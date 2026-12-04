@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+# k3panel - software control for an Elecraft K3 over RemoteRig
+# Copyright (C) 2026 NK8O
+#
+# This program is free software: you can redistribute it and/or modify it under
+# the terms of the GNU General Public License as published by the Free Software
+# Foundation, either version 3 of the License, or (at your option) any later
+# version. See the LICENSE file or <https://www.gnu.org/licenses/>.
+"""
+catbridge.py - share the K3's CAT port with external programs (WSJT-X, FreeDV,
+and logging software) while k3panel holds the single RemoteRig link.
+
+The bridge is a transparent K3 CAT pipe. External programs connect either to a
+virtual serial port (a PTY, which appears as /dev/ttys* on macOS/Linux) or to a
+TCP socket, speak native K3 CAT, and their commands are forwarded to the real
+radio over the RemoteRig link. Every reply the radio sends is broadcast back to
+all connected clients - exactly how a real K3 behaves on a shared serial bus with
+auto-info (AI) enabled, which is what WSJT-X, FreeDV and most loggers expect.
+
+Two commands are handled specially: TX; and RX; from a client are routed through
+set_ptt() so the RemoteRig box switches transmit audio on/off. That is what lets
+digital-mode audio (fed from a virtual sound device) actually reach the air when
+WSJT-X or FreeDV keys the radio over CAT.
+
+Several virtual ports can run at once, so (for example) WSJT-X and a logger can
+each open their own port and share the one radio.
+
+PTYs are a Unix feature (macOS/Linux). On Windows, use the TCP listener instead
+(or a com0com pair pointed at a small TCP<->serial shim).
+"""
+import os
+import errno
+import socket
+import threading
+import time
+
+try:
+    import pty
+    import tty
+    HAVE_PTY = True
+except Exception:                       # Windows, or no pty support
+    HAVE_PTY = False
+
+
+def split_cmds(buf):
+    """Split a byte buffer into complete ';'-terminated commands; return
+    (list_of_cmd_bytes, remainder_bytes)."""
+    out = []
+    while True:
+        i = buf.find(b';')
+        if i < 0:
+            break
+        out.append(buf[:i + 1])
+        buf = buf[i + 1:]
+    return out, buf
+
+
+class CatBridge:
+    """Forward K3 CAT between external clients and the radio.
+
+    send_cat(cmd_str)   -> forward a CAT command to the radio (k3panel's radio.send)
+    set_ptt(bool)       -> key/unkey WITH transmit-audio routing (radio.set_ptt)
+    """
+
+    def __init__(self, send_cat, set_ptt, log=print):
+        self.send_cat = send_cat
+        self.set_ptt = set_ptt
+        self.log = log
+        self.running = False
+        self._ptys = []                 # list of master fds
+        self._tcp = None
+        self._tcp_clients = []
+        self._lock = threading.Lock()
+
+    # ---------- lifecycle ----------
+    def start(self, n_ptys=2, tcp_port=None):
+        """Create the virtual ports. Returns a list of human-readable endpoints."""
+        self.running = True
+        paths = []
+        if HAVE_PTY and n_ptys > 0:
+            for _ in range(n_ptys):
+                try:
+                    mfd, sfd = pty.openpty()
+                    tty.setraw(mfd)
+                    name = os.ttyname(sfd)
+                    os.close(sfd)               # we drive the master; the name persists
+                    os.set_blocking(mfd, False) # never block the radio thread on a write
+                    self._ptys.append(mfd)
+                    paths.append(name)
+                except Exception as e:
+                    self.log(f'Virtual serial port failed: {e}')
+            if self._ptys:
+                threading.Thread(target=self._pty_loop, daemon=True).start()
+        elif n_ptys > 0 and not HAVE_PTY:
+            self.log('Virtual serial ports need macOS/Linux; use the TCP port on Windows.')
+        if tcp_port:
+            try:
+                srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                srv.bind(('127.0.0.1', int(tcp_port)))
+                srv.listen(5)
+                self._tcp = srv
+                threading.Thread(target=self._tcp_accept, daemon=True).start()
+                paths.append(f'TCP 127.0.0.1:{int(tcp_port)}')
+            except Exception as e:
+                self.log(f'TCP listener failed: {e}')
+        return paths
+
+    def stop(self):
+        self.running = False
+        for mfd in self._ptys:
+            try:
+                os.close(mfd)
+            except Exception:
+                pass
+        self._ptys.clear()
+        if self._tcp:
+            try:
+                self._tcp.close()
+            except Exception:
+                pass
+            self._tcp = None
+        with self._lock:
+            for c in self._tcp_clients:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+            self._tcp_clients.clear()
+
+    # ---------- client -> radio ----------
+    def _dispatch(self, cmds):
+        for c in cmds:
+            s = c.decode('latin1', 'ignore')
+            u = (s[:-1] if s.endswith(';') else s).upper()
+            if u == 'TX':
+                self.set_ptt(True)
+            elif u == 'RX':
+                self.set_ptt(False)
+            elif s:
+                self.send_cat(s)
+
+    def _pty_loop(self):
+        import select
+        bufs = {fd: b'' for fd in self._ptys}
+        while self.running and self._ptys:
+            try:
+                r, _, _ = select.select(list(self._ptys), [], [], 0.5)
+            except Exception:
+                break
+            for fd in r:
+                try:
+                    data = os.read(fd, 4096)
+                except OSError as e:
+                    if e.errno in (errno.EIO, errno.EBADF):
+                        continue           # no client attached yet / closed
+                    continue
+                if not data:
+                    continue
+                bufs[fd] = bufs.get(fd, b'') + data
+                cmds, bufs[fd] = split_cmds(bufs[fd])
+                if cmds:
+                    self._dispatch(cmds)
+
+    def _tcp_accept(self):
+        while self.running and self._tcp:
+            try:
+                conn, _ = self._tcp.accept()
+            except Exception:
+                break
+            with self._lock:
+                self._tcp_clients.append(conn)
+            threading.Thread(target=self._tcp_reader, args=(conn,), daemon=True).start()
+
+    def _tcp_reader(self, conn):
+        buf = b''
+        while self.running:
+            try:
+                data = conn.recv(4096)
+            except Exception:
+                break
+            if not data:
+                break
+            buf += data
+            cmds, buf = split_cmds(buf)
+            if cmds:
+                self._dispatch(cmds)
+        with self._lock:
+            if conn in self._tcp_clients:
+                self._tcp_clients.remove(conn)
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    # ---------- radio -> clients ----------
+    def on_reply(self, reply):
+        """Broadcast a radio CAT reply (str, ';'-terminated) to every client.
+        Called from the radio receive thread; must never block."""
+        if not self.running:
+            return
+        data = reply.encode('latin1', 'ignore')
+        for mfd in list(self._ptys):
+            try:
+                os.write(mfd, data)
+            except OSError:
+                pass                       # buffer full / no reader: drop
+            except Exception:
+                pass
+        with self._lock:
+            clients = list(self._tcp_clients)
+        for c in clients:
+            try:
+                c.sendall(data)
+            except Exception:
+                pass
+
+    def status(self):
+        with self._lock:
+            tcp = len(self._tcp_clients)
+        return {'ptys': len(self._ptys), 'tcp_clients': tcp}

@@ -1,0 +1,1161 @@
+#!/usr/bin/env python3
+# k3panel - software control for an Elecraft K3 over RemoteRig
+# Copyright (C) 2026 NK8O
+#
+# This program is free software: you can redistribute it and/or modify it under
+# the terms of the GNU General Public License as published by the Free Software
+# Foundation, either version 3 of the License, or (at your option) any later
+# version. See the LICENSE file or <https://www.gnu.org/licenses/>.
+"""
+k3panel.py - a purpose-built graphical control panel for an Elecraft K3 reached
+over a RemoteRig link, built on the proven rrclink.py transport.
+
+Tabbed layout:
+  Radio    - dual VFO (click-a-digit tuning, 1 Hz), mode/band/filter, RIT/XIT,
+             split, S/PWR/ALC/SWR meters, AF/RF gain, PTT/VOX, carrier, ATU,
+             transmit power, and CW text sending.
+  Receive  - AGC fast/slow/off, passband center (IS), CW pitch readout,
+             sidetone level (ML).
+  Transmit - speech compression (CP), Extended-SSB TX audio (ES), mic gain (MG).
+  Audio    - input/output device choice, local volume + mute (independent of the
+             radio's AF gain), jitter-buffer and output-latency settings.
+  Server   - radio IP, starting port, SIP password, Connect/Disconnect, Radio Off.
+
+Built around the K3's command set (Programmer's Reference, Rev. F6/G5) and synced
+via the K3's own auto-info (AI2). Note: AI2 echoes only FRONT-PANEL changes, so
+CAT-commanded changes are reflected locally in the UI.
+
+Requires PyQt6, numpy, sounddevice, and rrclink.py in the same folder.
+Run:  python3 k3panel.py    (keep the RemoteRig control box OFF)
+"""
+import os
+import re
+import sys
+import threading
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from rrclink import RrcLink, FRAME  # noqa: E402
+try:
+    from rrclink import AudioIO
+except Exception:
+    AudioIO = None
+
+from PyQt6.QtCore import Qt, QObject, QTimer, QSettings, pyqtSignal  # noqa: E402
+from PyQt6.QtGui import QFont                                      # noqa: E402
+from PyQt6.QtWidgets import (                                      # noqa: E402
+    QApplication, QWidget, QLabel, QLineEdit, QPushButton, QSlider, QProgressBar,
+    QGridLayout, QHBoxLayout, QVBoxLayout, QGroupBox, QComboBox, QTabWidget,
+    QSpinBox, QMenu)
+
+
+# ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
+MODES = [('LSB', 1), ('USB', 2), ('CW', 3), ('CW-R', 7),
+         ('DATA', 6), ('DATA-R', 9), ('AM', 5), ('FM', 4)]
+BANDS = [('160 m', 0), ('80 m', 1), ('60 m', 2), ('40 m', 3), ('30 m', 4),
+         ('20 m', 5), ('17 m', 6), ('15 m', 7), ('12 m', 8), ('10 m', 9), ('6 m', 10)]
+BW_PRESETS = [50, 100, 200, 300, 400, 500, 1000, 1800, 2400, 2700, 2800, 4000]  # Hz
+AGC_FAST, AGC_SLOW, AGC_OFF = '002', '004', '000'   # GTnnn (000=off: see notes)
+
+
+def cmd_base(s):
+    m = re.match(r'([A-Z]+\$?)', s)
+    return m.group(1) if m else s
+
+
+def list_audio_devices():
+    """Return (inputs, outputs) as lists of (index, name). Empty if sounddevice
+    is unavailable."""
+    try:
+        import sounddevice as sd
+        devs = sd.query_devices()
+        ins, outs = [], []
+        for i, d in enumerate(devs):
+            if d['max_input_channels'] > 0:
+                ins.append((i, d['name']))
+            if d['max_output_channels'] > 0:
+                outs.append((i, d['name']))
+        return ins, outs
+    except Exception:
+        return [], []
+
+
+# ---- click-a-digit frequency display ----------------------------------------
+class FrequencyDisplay(QWidget):
+    """Large frequency readout, 1 Hz resolution. Click a digit to pick the tuning
+    rate; mouse-wheel or Up/Down arrows change that digit (with carry); Left/Right
+    move the selected digit. Emits freqChanged(Hz) only on user tuning, not when
+    set from the radio."""
+    freqChanged = pyqtSignal(int)
+    NDIG = 8                                     # 10 MHz ... 1 Hz
+
+    def __init__(self, pt=30):
+        super().__init__()
+        self.hz = 0
+        self.sel = 5                             # default 100 Hz digit
+        self.labels = []
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        lay = QHBoxLayout(self)
+        lay.setSpacing(0)
+        lay.setContentsMargins(4, 2, 4, 2)
+        self._f = QFont('Menlo', pt, QFont.Weight.Bold)
+        self._ful = QFont('Menlo', pt, QFont.Weight.Bold); self._ful.setUnderline(True)
+        for i in range(self.NDIG):
+            lbl = QLabel('0')
+            lbl.setFont(self._f)
+            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lbl.mousePressEvent = (lambda e, idx=i: self._select(idx))
+            self.labels.append(lbl)
+            lay.addWidget(lbl)
+            if i in (1, 4):                      # group as DD.DDD.DDD
+                sep = QLabel('.'); sep.setFont(self._f)
+                lay.addWidget(sep)
+        lay.addStretch(0)
+        self._refresh()
+
+    def place(self, idx):
+        return 10 ** (self.NDIG - 1 - idx)
+
+    def _select(self, idx):
+        self.sel = idx
+        self._refresh()
+        self.setFocus()
+
+    def set_hz(self, hz):                        # from the radio: no signal emitted
+        try:
+            self.hz = max(0, min(99_999_999, int(hz)))
+        except (ValueError, TypeError):
+            return
+        self._refresh()
+
+    def _refresh(self):
+        s = f'{self.hz:0{self.NDIG}d}'
+        for i, lbl in enumerate(self.labels):
+            lbl.setText(s[i])
+            lbl.setFont(self._ful if i == self.sel else self._f)   # underline tunable digit
+
+    def _bump(self, direction):
+        self.set_hz(self.hz + direction * self.place(self.sel))
+        self.freqChanged.emit(self.hz)
+
+    def wheelEvent(self, e):
+        self._bump(1 if e.angleDelta().y() > 0 else -1)
+
+    def keyPressEvent(self, e):
+        k = e.key()
+        if k == Qt.Key.Key_Up:
+            self._bump(1)
+        elif k == Qt.Key.Key_Down:
+            self._bump(-1)
+        elif k == Qt.Key.Key_Left:
+            self._select(max(0, self.sel - 1))
+        elif k == Qt.Key.Key_Right:
+            self._select(min(self.NDIG - 1, self.sel + 1))
+        else:
+            super().keyPressEvent(e)
+
+
+# ---- radio controller -------------------------------------------------------
+class K3Radio(QObject):
+    sig_state = pyqtSignal(str, str)
+    sig_param = pyqtSignal(str, str)
+    sig_log = pyqtSignal(str)
+
+    INITIAL = ('FA;', 'FB;', 'MD;', 'MD$;', 'BW;', 'BW$;', 'RT;', 'XT;', 'RO;', 'FT;',
+               'AG;', 'RG;', 'PC;', 'KS;', 'MG;', 'TM;', 'BN;', 'PS;', 'TQ;',
+               'GT;', 'IS;', 'CW;', 'ML;', 'CP;', 'ES;', 'IF;')
+
+    def __init__(self):
+        super().__init__()
+        self.link = None
+        self.params = {}
+        self.connected = False
+        self.ptt = False
+        self.cat_listeners = []                  # extra raw-reply taps (e.g. CAT bridge)
+
+    def add_cat_listener(self, cb):
+        if cb not in self.cat_listeners:
+            self.cat_listeners.append(cb)
+
+    def remove_cat_listener(self, cb):
+        if cb in self.cat_listeners:
+            self.cat_listeners.remove(cb)
+
+    def connect_radio(self, host, pw, ports):
+        if self.link is not None:
+            self.close()
+        try:
+            self.link = RrcLink(host, pw, ports=ports, log=self.sig_log.emit)
+        except Exception as e:
+            self.sig_state.emit('error', str(e)); return False
+        self.link.on_cat = self._on_cat
+        self.link.on_state = self._on_state
+        try:
+            self.link.start()
+        except Exception as e:
+            self.sig_state.emit('error', str(e)); self.link = None; return False
+        return True
+
+    def _on_state(self, state, info=''):
+        self.connected = (state == 'connected')
+        if state == 'connected':
+            self.send('K31;')                        # K3 extended mode (fuller CAT responses)
+            self.send('AI2;')
+            self._request_initial()
+        self.sig_state.emit(state, info)
+
+    def _on_cat(self, reply):
+        # fan every raw reply out to external taps (the CAT bridge) first, so
+        # WSJT-X / FreeDV / loggers see exactly what the radio sent
+        full = reply if reply.endswith(';') else reply + ';'
+        for cb in self.cat_listeners:
+            try:
+                cb(full)
+            except Exception:
+                pass
+        r = reply[:-1] if reply.endswith(';') else reply
+        if not r:
+            return
+        base = cmd_base(r)
+        self.params[base] = r[len(base):]
+        self.sig_param.emit(base, r[len(base):])
+
+    def _request_initial(self):
+        def poll():
+            for _ in range(100):
+                if not self.connected:
+                    return
+                if self.params:
+                    break
+                threading.Event().wait(0.1)
+            for _ in range(6):
+                if not self.connected:
+                    return
+                pending = [q for q in self.INITIAL if cmd_base(q) not in self.params]
+                if not pending:
+                    return
+                for q in pending:
+                    self.send(q)
+                threading.Event().wait(1.5)
+        threading.Thread(target=poll, daemon=True).start()
+
+    def send(self, cmd):
+        if self.link and (self.connected or cmd.startswith('AI')):
+            self.link.send_cat(cmd if cmd.endswith(';') else cmd + ';')
+
+    def param(self, base):
+        return self.params.get(base, '')
+
+    def set_ptt(self, on):
+        if self.link:
+            self.link.set_ptt(on); self.ptt = on
+
+    def tune(self):
+        if self.link:
+            self.link.tune()
+
+    def send_cw(self, text, wpm=None):
+        if self.link:
+            self.link.send_cw_text(text, wpm=wpm)
+
+    def close(self):
+        if self.link:
+            try:
+                self.link.close()
+            except Exception:
+                pass
+            self.link = None
+        self.connected = False
+
+
+# ---- main window ------------------------------------------------------------
+class K3Panel(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle('K3 Remote (RemoteRig)')
+        self.settings = QSettings('K3Panel', 'K3Panel')
+        self.radio = K3Radio()
+        self.audio = None
+        self.bridge = None                         # CAT bridge (WSJT-X/FreeDV/loggers)
+        self._active_tm = '0'                      # TM mode currently in effect on the radio
+        self._reply_tm = '0'                       # route the next BG reply by this
+        self._meter_tick = 0
+        self._tq_tx = False                        # radio-reported transmit state (TQ)
+        self._was_tx = False
+        self._rit_off = 0                          # RIT/XIT offset in Hz
+        self._connect_btns = []
+        # ATU in-line/bypass is not readable over CAT, so we track it ourselves
+        # and remember it between runs.
+        self._atu_inline = self.settings.value('atu_inline', 'true') in (True, 'true')
+
+        self.radio.sig_state.connect(self.on_state)
+        self.radio.sig_param.connect(self.on_param)
+        self.radio.sig_log.connect(lambda m: self.status.setText(str(m)))
+
+        self._build_ui()
+        self._restore_settings()
+
+        self.meter_timer = QTimer(self)
+        self.meter_timer.timeout.connect(self._poll_meter)
+        self.meter_timer.start(250)
+
+    # ---------- top-level layout ----------
+    def _build_ui(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(6, 4, 6, 4)
+        root.setSpacing(4)
+        root.addLayout(self._top_strip())
+
+        self.tabs = QTabWidget()
+        self.radio_tab = self._radio_tab()
+        self.receive_tab = self._receive_tab()
+        self.transmit_tab = self._transmit_tab()
+        self.audio_tab = self._audio_tab()
+        self.bridge_tab = self._bridge_tab()
+        self.server_tab = self._server_tab()
+        self.tabs.addTab(self.radio_tab, 'Radio')
+        self.tabs.addTab(self.receive_tab, 'Receive')
+        self.tabs.addTab(self.transmit_tab, 'Transmit')
+        self.tabs.addTab(self.audio_tab, 'Audio')
+        self.tabs.addTab(self.bridge_tab, 'Bridge')
+        self.tabs.addTab(self.server_tab, 'Server')
+        root.addWidget(self.tabs)
+
+        self.status = QLabel('Not connected.')
+        root.addWidget(self.status)
+        self._update_addr_lbl()
+
+    def _top_strip(self):
+        bar = QHBoxLayout()
+        self.led = QLabel('  '); self.led.setFixedWidth(20); self._set_led('grey')
+        self.addr_lbl = QLabel('')
+        self.connect_btn = QPushButton('Connect'); self.connect_btn.clicked.connect(self.toggle_connect)
+        self._connect_btns.append(self.connect_btn)
+        bar.addWidget(QLabel('Pwr:')); bar.addWidget(self.led)
+        bar.addWidget(self.addr_lbl, 1)
+        bar.addWidget(self.connect_btn)
+        return bar
+
+    # ---------- Radio tab ----------
+    def _radio_tab(self):
+        w = QWidget()
+        lay = QVBoxLayout(w); lay.setContentsMargins(2, 2, 2, 2); lay.setSpacing(4)
+        lay.addWidget(self._vfo_group())
+        lay.addWidget(self._mode_band_group())
+        lay.addWidget(self._meter_gain_group())
+        lay.addWidget(self._tx_group())
+        lay.addWidget(self._cw_group())
+        lay.addStretch(1)
+        return w
+
+    def _vfo_group(self):
+        g = QGroupBox('VFO')
+        grid = QGridLayout(g)
+        taga = QLabel('VFO A'); tagb = QLabel('VFO B')
+        for t in (taga, tagb):
+            t.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.vfoa = FrequencyDisplay(22); self.vfob = FrequencyDisplay(22)
+        self.vfoa.freqChanged.connect(lambda hz: self.radio.send(f'FA{hz:011d};'))
+        self.vfob.freqChanged.connect(lambda hz: self.radio.send(f'FB{hz:011d};'))
+        self.enta = QLineEdit(); self.enta.setPlaceholderText('A MHz → Enter')
+        self.enta.returnPressed.connect(lambda: self._set_freq(self.enta, 'FA'))
+        self.entb = QLineEdit(); self.entb.setPlaceholderText('B MHz → Enter')
+        self.entb.returnPressed.connect(lambda: self._set_freq(self.entb, 'FB'))
+
+        a2b = QPushButton('A ▶ B'); a2b.clicked.connect(self._a_to_b)
+        b2a = QPushButton('B ▶ A'); b2a.clicked.connect(self._b_to_a)
+        swap = QPushButton('A ◀▶ B'); swap.clicked.connect(self._swap_ab)
+
+        grid.addWidget(taga, 0, 0); grid.addWidget(tagb, 0, 1)
+        grid.addWidget(self.vfoa, 1, 0); grid.addWidget(self.vfob, 1, 1)
+        grid.addWidget(self.enta, 2, 0); grid.addWidget(self.entb, 2, 1)
+        btns = QHBoxLayout(); btns.addWidget(a2b); btns.addWidget(swap); btns.addWidget(b2a)
+        grid.addLayout(btns, 3, 0, 1, 2)
+        return g
+
+    def _mode_box(self):
+        box = QComboBox()
+        for name, code in MODES:
+            box.addItem(name, code)
+        return box
+
+    def _bw_box(self):
+        box = QComboBox()
+        for hz in BW_PRESETS:
+            box.addItem(f'{hz} Hz', hz)
+        return box
+
+    def _mode_band_group(self):
+        g = QGroupBox('Mode / Band / Filter')
+        grid = QGridLayout(g)
+        self.mode_box = self._mode_box()
+        self.mode_box.activated.connect(lambda: self._after_change(f'MD{self.mode_box.currentData()};'))
+        self.band_box = QComboBox()
+        for name, num in BANDS:
+            self.band_box.addItem(name, num)
+        self.band_box.activated.connect(lambda: self._after_change(f'BN{self.band_box.currentData():02d};'))
+        self.bw_box = self._bw_box()
+        self.bw_box.activated.connect(self._apply_bw)
+        grid.addWidget(QLabel('A: Mode'), 0, 0); grid.addWidget(self.mode_box, 0, 1)
+        grid.addWidget(QLabel('BW'), 0, 2); grid.addWidget(self.bw_box, 0, 3)
+        grid.addWidget(QLabel('Band'), 0, 4); grid.addWidget(self.band_box, 0, 5)
+        # VFO B mode / bandwidth (MD$ / BW$)
+        self.mode_box_b = self._mode_box()
+        self.mode_box_b.activated.connect(lambda: self.radio.send(f'MD${self.mode_box_b.currentData()};'))
+        self.bw_box_b = self._bw_box()
+        self.bw_box_b.activated.connect(self._apply_bw_b)
+        grid.addWidget(QLabel('B: Mode'), 1, 0); grid.addWidget(self.mode_box_b, 1, 1)
+        grid.addWidget(QLabel('BW'), 1, 2); grid.addWidget(self.bw_box_b, 1, 3)
+        self.rit_btn = QPushButton('RIT'); self.rit_btn.setCheckable(True); self.rit_btn.setFixedWidth(46)
+        self.rit_btn.clicked.connect(lambda on: self._rit_xit('RT', on))
+        self.xit_btn = QPushButton('XIT'); self.xit_btn.setCheckable(True); self.xit_btn.setFixedWidth(46)
+        self.xit_btn.clicked.connect(lambda on: self._rit_xit('XT', on))
+        self.rit_off = QLabel('0 Hz'); self.rit_off.setFixedWidth(74)
+        self.rit_off.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        dn = QPushButton('−'); dn.setFixedWidth(28); dn.clicked.connect(lambda: self._rit_bump(-1))
+        up = QPushButton('+'); up.setFixedWidth(28); up.clicked.connect(lambda: self._rit_bump(1))
+        clr = QPushButton('Clr'); clr.setFixedWidth(40); clr.clicked.connect(self._rit_clear)
+        self.split_btn = QPushButton('Split'); self.split_btn.setCheckable(True); self.split_btn.setFixedWidth(50)
+        self.split_btn.clicked.connect(self._on_split)
+        row = QHBoxLayout()
+        for wdg in (self.rit_btn, self.xit_btn, dn, self.rit_off, up, clr, self.split_btn):
+            row.addWidget(wdg)
+        row.addStretch(1)
+        grid.addLayout(row, 2, 0, 1, 6)
+        return g
+
+    def _bar(self, rng, fmt):
+        b = QProgressBar(); b.setRange(0, rng); b.setTextVisible(True); b.setFormat(fmt)
+        b.setFixedHeight(16)
+        b.setStyleSheet(
+            'QProgressBar { border: 1px solid #777; border-radius: 3px; text-align: center; }'
+            'QProgressBar::chunk { background-color: #1e88e5; }')
+        return b
+
+    def _meter_gain_group(self):
+        g = QGroupBox('Meters / Gain')
+        grid = QGridLayout(g); grid.setVerticalSpacing(3)
+        self.s_meter = self._bar(21, 'S —')        # RX, from SM
+        self.pwr_meter = self._bar(12, 'PWR —')    # TX, from BG while TM0
+        self.alc_meter = self._bar(7, 'ALC —')     # TX, from BG while TM1
+        self.swr_meter = self._bar(40, 'SWR —')    # TX, from SW (1.0-5.0:1)
+        grid.addWidget(self.s_meter, 0, 0); grid.addWidget(self.pwr_meter, 0, 1)
+        grid.addWidget(self.alc_meter, 1, 0); grid.addWidget(self.swr_meter, 1, 1)
+        self.af = QSlider(Qt.Orientation.Horizontal); self.af.setRange(0, 255)
+        self.af.sliderReleased.connect(lambda: self.radio.send(f'AG{self.af.value():03d};'))
+        self.rf = QSlider(Qt.Orientation.Horizontal); self.rf.setRange(0, 250)
+        self.rf.sliderReleased.connect(lambda: self.radio.send(f'RG{self.rf.value():03d};'))
+        grid.addWidget(QLabel('AF'), 2, 0); grid.addWidget(self.af, 2, 1)
+        grid.addWidget(QLabel('RF'), 3, 0); grid.addWidget(self.rf, 3, 1)
+        return g
+
+    def _tx_group(self):
+        g = QGroupBox('Transmit')
+        grid = QGridLayout(g)
+        self.send_mode_btn = QPushButton('PTT'); self.send_mode_btn.setCheckable(True)
+        self.send_mode_btn.setToolTip('Toggle keying mode: PTT (manual) or VOX.')
+        self.send_mode_btn.toggled.connect(self._on_send_mode)
+        self.ptt_btn = QPushButton('PTT'); self.ptt_btn.setCheckable(True)
+        self.ptt_btn.clicked.connect(self._on_ptt)
+        self.tune_btn = QPushButton('Carrier'); self.tune_btn.setCheckable(True)
+        self.tune_btn.setToolTip('Key a carrier (SWH16). Click again to stop.')
+        self.tune_btn.clicked.connect(self._on_tune)
+        self.atutune_btn = QPushButton('ATU Tune')
+        self.atutune_btn.setToolTip('Run the internal ATU tune cycle (SWT19).')
+        self.atutune_btn.clicked.connect(lambda: self.radio.send('SWT19;'))
+        self.atu_btn = QPushButton('ATU ?')
+        self.atu_btn.setToolTip('Toggle the ATU in-line / bypass (SWH19).\n'
+                                'Right-click to correct the shown state without '
+                                'switching the radio.')
+        self.atu_btn.clicked.connect(self._on_atu_toggle)
+        self.atu_btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.atu_btn.customContextMenuRequested.connect(self._atu_menu)
+        self.pwr_lbl = QLabel('PWR —')
+        self.pwr = QSlider(Qt.Orientation.Horizontal); self.pwr.setRange(0, 110)
+        self.pwr.sliderReleased.connect(lambda: self.radio.send(f'PC{self.pwr.value():03d};'))
+        self.pwr.valueChanged.connect(lambda v: self.pwr_lbl.setText(f'PWR {v}'))   # live
+        r0 = QHBoxLayout()
+        for wdg in (self.send_mode_btn, self.ptt_btn, self.tune_btn, self.atutune_btn, self.atu_btn):
+            r0.addWidget(wdg)
+        grid.addLayout(r0, 0, 0, 1, 4)
+        grid.addWidget(self.pwr_lbl, 1, 0); grid.addWidget(self.pwr, 1, 1, 1, 3)
+        return g
+
+    def _cw_group(self):
+        g = QGroupBox('CW')
+        grid = QGridLayout(g)
+        grid.addWidget(QLabel('WPM'), 0, 0)
+        self.wpm = QSlider(Qt.Orientation.Horizontal); self.wpm.setRange(8, 50); self.wpm.setValue(20)
+        self.wpm.sliderReleased.connect(lambda: self.radio.send(f'KS{self.wpm.value():03d};'))
+        self.wpm_lbl = QLabel('20')
+        self.wpm.valueChanged.connect(lambda v: self.wpm_lbl.setText(str(v)))
+        self.cw_entry = QLineEdit(); self.cw_entry.setPlaceholderText('CW text → Enter')
+        self.cw_entry.returnPressed.connect(self._send_cw)
+        grid.addWidget(self.wpm, 0, 1, 1, 3); grid.addWidget(self.wpm_lbl, 0, 4)
+        grid.addWidget(self.cw_entry, 1, 0, 1, 5)
+        return g
+
+    # ---------- Receive tab ----------
+    def _receive_tab(self):
+        w = QWidget()
+        lay = QVBoxLayout(w); lay.setContentsMargins(4, 4, 4, 4); lay.setSpacing(6)
+
+        agc = QGroupBox('AGC')
+        ag = QHBoxLayout(agc)
+        self.agc_fast = QPushButton('Fast'); self.agc_fast.setCheckable(True)
+        self.agc_slow = QPushButton('Slow'); self.agc_slow.setCheckable(True)
+        self.agc_off = QPushButton('Off'); self.agc_off.setCheckable(True)
+        self.agc_off.setToolTip('GT000 — if your firmware ignores this, tell me and '
+                                'I will switch Off to the front-panel AGC-hold.')
+        self.agc_fast.clicked.connect(lambda: self._set_agc(AGC_FAST))
+        self.agc_slow.clicked.connect(lambda: self._set_agc(AGC_SLOW))
+        self.agc_off.clicked.connect(lambda: self._set_agc(AGC_OFF))
+        for b in (self.agc_fast, self.agc_slow, self.agc_off):
+            ag.addWidget(b)
+        ag.addStretch(1)
+        lay.addWidget(agc)
+
+        cen = QGroupBox('Passband center (current mode)')
+        cg = QGridLayout(cen)
+        self.is_spin = QSpinBox(); self.is_spin.setRange(0, 9999); self.is_spin.setSingleStep(10)
+        self.is_spin.setSuffix(' Hz'); self.is_spin.setValue(1500)
+        self.is_spin.editingFinished.connect(self._apply_is)
+        center_btn = QPushButton('Center'); center_btn.setToolTip('Recenter the passband (IS 9999).')
+        center_btn.clicked.connect(self._center_is)
+        cg.addWidget(QLabel('Center (IS)'), 0, 0); cg.addWidget(self.is_spin, 0, 1)
+        cg.addWidget(center_btn, 0, 2)
+        cg.addWidget(QLabel('CW pitch'), 1, 0)
+        self.cwpitch_lbl = QLabel('—')
+        cg.addWidget(self.cwpitch_lbl, 1, 1)
+        note = QLabel('CW pitch is read-only over CAT (set it on the radio).')
+        note.setStyleSheet('color: gray;')
+        cg.addWidget(note, 1, 2)
+        lay.addWidget(cen)
+
+        st = QGroupBox('Sidetone / monitor level')
+        sg = QGridLayout(st)
+        self.ml = QSlider(Qt.Orientation.Horizontal); self.ml.setRange(0, 60)
+        self.ml_lbl = QLabel('—')
+        self.ml.valueChanged.connect(lambda v: self.ml_lbl.setText(str(v)))
+        self.ml.sliderReleased.connect(lambda: self.radio.send(f'ML{self.ml.value():03d};'))
+        sg.addWidget(QLabel('Level (ML)'), 0, 0); sg.addWidget(self.ml, 0, 1); sg.addWidget(self.ml_lbl, 0, 2)
+        lay.addWidget(st)
+        lay.addStretch(1)
+        return w
+
+    # ---------- Transmit tab ----------
+    def _transmit_tab(self):
+        w = QWidget()
+        lay = QVBoxLayout(w); lay.setContentsMargins(4, 4, 4, 4); lay.setSpacing(6)
+
+        bwg = QGroupBox('SSB transmit audio')
+        bg = QGridLayout(bwg)
+        self.essb_btn = QPushButton('Extended SSB (wide)'); self.essb_btn.setCheckable(True)
+        self.essb_btn.setToolTip('ES — toggles the wider ESSB transmit passband.')
+        self.essb_btn.toggled.connect(self._on_essb)
+        bg.addWidget(self.essb_btn, 0, 0)
+        tnote = QLabel('The K3 has no direct CAT command for SSB TX bandwidth; '
+                       'ESSB (wide/normal) is the closest. TX EQ can shape the\n'
+                       'transmit audio further — say the word and I will add it.')
+        tnote.setStyleSheet('color: gray;'); tnote.setWordWrap(True)
+        bg.addWidget(tnote, 1, 0)
+        lay.addWidget(bwg)
+
+        cg = QGroupBox('Processing / gain')
+        cgl = QGridLayout(cg)
+        self.cmp = QSlider(Qt.Orientation.Horizontal); self.cmp.setRange(0, 40)
+        self.cmp_lbl = QLabel('—')
+        self.cmp.valueChanged.connect(lambda v: self.cmp_lbl.setText(str(v)))
+        self.cmp.sliderReleased.connect(lambda: self.radio.send(f'CP{self.cmp.value():03d};'))
+        cgl.addWidget(QLabel('Compression (CP)'), 0, 0); cgl.addWidget(self.cmp, 0, 1); cgl.addWidget(self.cmp_lbl, 0, 2)
+        self.mic = QSlider(Qt.Orientation.Horizontal); self.mic.setRange(0, 60)
+        self.mic_lbl = QLabel('—')
+        self.mic.valueChanged.connect(lambda v: self.mic_lbl.setText(str(v)))
+        self.mic.sliderReleased.connect(lambda: self.radio.send(f'MG{self.mic.value():03d};'))
+        cgl.addWidget(QLabel('Mic gain (MG)'), 1, 0); cgl.addWidget(self.mic, 1, 1); cgl.addWidget(self.mic_lbl, 1, 2)
+        lay.addWidget(cg)
+        lay.addStretch(1)
+        return w
+
+    # ---------- Audio tab ----------
+    def _audio_tab(self):
+        w = QWidget()
+        lay = QVBoxLayout(w); lay.setContentsMargins(4, 4, 4, 4); lay.setSpacing(6)
+        ins, outs = list_audio_devices()
+
+        dev = QGroupBox('Devices')
+        dg = QGridLayout(dev)
+        self.out_combo = QComboBox(); self.out_combo.addItem('System default', None)
+        for idx, name in outs:
+            self.out_combo.addItem(f'{idx}: {name}', idx)
+        self.in_combo = QComboBox(); self.in_combo.addItem('System default', None)
+        for idx, name in ins:
+            self.in_combo.addItem(f'{idx}: {name}', idx)
+        apply_btn = QPushButton('Apply'); apply_btn.setToolTip('Reopen audio with the selected devices/latency.')
+        apply_btn.clicked.connect(self._apply_audio)
+        dg.addWidget(QLabel('Output (speaker)'), 0, 0); dg.addWidget(self.out_combo, 0, 1)
+        dg.addWidget(QLabel('Input (mic)'), 1, 0); dg.addWidget(self.in_combo, 1, 1)
+        dg.addWidget(apply_btn, 2, 1)
+        if not ins and not outs:
+            miss = QLabel('sounddevice not available — install it for audio device control.')
+            miss.setStyleSheet('color: gray;'); dg.addWidget(miss, 3, 0, 1, 2)
+        lay.addWidget(dev)
+
+        vol = QGroupBox('Local playback (independent of the radio AF gain)')
+        vg = QGridLayout(vol)
+        self.vol = QSlider(Qt.Orientation.Horizontal); self.vol.setRange(0, 150); self.vol.setValue(100)
+        self.vol_lbl = QLabel('100%')
+        self.vol.valueChanged.connect(self._on_volume)
+        self.mute_btn = QPushButton('Mute'); self.mute_btn.setCheckable(True)
+        self.mute_btn.setToolTip('Silence local playback only — the radio keeps receiving.')
+        self.mute_btn.toggled.connect(self._on_mute)
+        vg.addWidget(QLabel('Volume'), 0, 0); vg.addWidget(self.vol, 0, 1); vg.addWidget(self.vol_lbl, 0, 2)
+        vg.addWidget(self.mute_btn, 1, 1)
+        lay.addWidget(vol)
+
+        buf = QGroupBox('Buffering')
+        bg = QGridLayout(buf)
+        self.jitter_spin = QSpinBox(); self.jitter_spin.setRange(20, 400); self.jitter_spin.setSingleStep(20)
+        self.jitter_spin.setSuffix(' ms'); self.jitter_spin.setValue(100)
+        self.jitter_spin.valueChanged.connect(self._on_jitter)
+        self.lat_combo = QComboBox()
+        self.lat_combo.addItem('Default', None); self.lat_combo.addItem('Low', 'low'); self.lat_combo.addItem('High', 'high')
+        bg.addWidget(QLabel('Jitter buffer'), 0, 0); bg.addWidget(self.jitter_spin, 0, 1)
+        bg.addWidget(QLabel('Output latency'), 1, 0); bg.addWidget(self.lat_combo, 1, 1)
+        lnote = QLabel('Jitter buffer applies live; latency applies on Apply / reconnect.')
+        lnote.setStyleSheet('color: gray;'); lnote.setWordWrap(True)
+        bg.addWidget(lnote, 2, 0, 1, 2)
+        lay.addWidget(buf)
+        lay.addStretch(1)
+        return w
+
+    # ---------- Bridge tab ----------
+    def _bridge_tab(self):
+        w = QWidget()
+        lay = QVBoxLayout(w); lay.setContentsMargins(4, 4, 4, 4); lay.setSpacing(6)
+
+        cfg = QGroupBox('CAT bridge (WSJT-X / FreeDV / logging)')
+        g = QGridLayout(cfg)
+        self.npty_spin = QSpinBox(); self.npty_spin.setRange(0, 6); self.npty_spin.setValue(2)
+        self.npty_spin.setToolTip('Virtual serial ports to create (one per external program).')
+        self.tcp_btn = QPushButton('Also listen on TCP'); self.tcp_btn.setCheckable(True)
+        self.tcp_port = QSpinBox(); self.tcp_port.setRange(1024, 65535); self.tcp_port.setValue(7373)
+        self.bridge_btn = QPushButton('Start bridge'); self.bridge_btn.setCheckable(True)
+        self.bridge_btn.toggled.connect(self._toggle_bridge)
+        g.addWidget(QLabel('Virtual serial ports'), 0, 0); g.addWidget(self.npty_spin, 0, 1)
+        g.addWidget(self.tcp_btn, 1, 0); g.addWidget(self.tcp_port, 1, 1)
+        g.addWidget(self.bridge_btn, 2, 0, 1, 2)
+        lay.addWidget(cfg)
+
+        pg = QGroupBox('Endpoints (point your program here)')
+        pl = QVBoxLayout(pg)
+        self.bridge_paths = QLabel('(bridge stopped)')
+        self.bridge_paths.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.bridge_paths.setStyleSheet('font-family: Menlo, monospace;')
+        self.bridge_paths.setWordWrap(True)
+        pl.addWidget(self.bridge_paths)
+        lay.addWidget(pg)
+
+        howto = QLabel(
+            'In WSJT-X / FreeDV: Rig = "Elecraft K3/K3S", Serial Port = a path '
+            'above, PTT = CAT. In your logger: same K3 serial port (use a second '
+            'port so both run at once).\n\n'
+            'Audio for digital modes: on the Audio tab pick your virtual sound '
+            'devices — set Output to the cable WSJT-X listens on (RX), and Input '
+            'to the cable WSJT-X transmits on (TX). You need two loopback devices '
+            '(e.g. two BlackHole / Loopback cables). The radio keys automatically '
+            'when the program sends CAT TX.')
+        howto.setWordWrap(True); howto.setStyleSheet('color: gray;')
+        lay.addWidget(howto)
+        lay.addStretch(1)
+        return w
+
+    def _toggle_bridge(self, on):
+        if on:
+            try:
+                from catbridge import CatBridge
+            except Exception as e:
+                self.status.setText(f'Bridge unavailable: {e}')
+                self.bridge_btn.blockSignals(True); self.bridge_btn.setChecked(False)
+                self.bridge_btn.blockSignals(False); return
+            self.bridge = CatBridge(self.radio.send, self.radio.set_ptt,
+                                    log=lambda m: self.status.setText(str(m)))
+            port = self.tcp_port.value() if self.tcp_btn.isChecked() else None
+            paths = self.bridge.start(n_ptys=self.npty_spin.value(), tcp_port=port)
+            self.radio.add_cat_listener(self.bridge.on_reply)
+            self.bridge_paths.setText('\n'.join(paths) if paths else '(no ports created)')
+            self.bridge_btn.setText('Stop bridge')
+            self.status.setText('CAT bridge running.')
+        else:
+            if self.bridge:
+                self.radio.remove_cat_listener(self.bridge.on_reply)
+                self.bridge.stop(); self.bridge = None
+            self.bridge_paths.setText('(bridge stopped)')
+            self.bridge_btn.setText('Start bridge')
+
+    # ---------- Server tab ----------
+    def _server_tab(self):
+        w = QWidget()
+        lay = QVBoxLayout(w); lay.setContentsMargins(4, 4, 4, 4); lay.setSpacing(6)
+        box = QGroupBox('RemoteRig / radio connection')
+        grid = QGridLayout(box)
+        self.ip_edit = QLineEdit(); self.ip_edit.setPlaceholderText('radio-side RRC IP')
+        self.ip_edit.textChanged.connect(self._update_addr_lbl)
+        self.port_edit = QLineEdit('45025'); self.port_edit.setPlaceholderText('starting port')
+        self.port_edit.setFixedWidth(90)
+        self.port_edit.textChanged.connect(self._update_addr_lbl)
+        self.pw_edit = QLineEdit(); self.pw_edit.setPlaceholderText('SIP password')
+        self.pw_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.show_pw = QPushButton('Show'); self.show_pw.setCheckable(True); self.show_pw.setFixedWidth(54)
+        self.show_pw.toggled.connect(lambda on: self.pw_edit.setEchoMode(
+            QLineEdit.EchoMode.Normal if on else QLineEdit.EchoMode.Password))
+        grid.addWidget(QLabel('Radio IP'), 0, 0); grid.addWidget(self.ip_edit, 0, 1, 1, 2)
+        grid.addWidget(QLabel('Start port'), 1, 0); grid.addWidget(self.port_edit, 1, 1)
+        grid.addWidget(QLabel('(uses this port and the next two)'), 1, 2)
+        grid.addWidget(QLabel('Password'), 2, 0); grid.addWidget(self.pw_edit, 2, 1); grid.addWidget(self.show_pw, 2, 2)
+        lay.addWidget(box)
+
+        row = QHBoxLayout()
+        self.connect_btn2 = QPushButton('Connect'); self.connect_btn2.clicked.connect(self.toggle_connect)
+        self._connect_btns.append(self.connect_btn2)
+        self.off_btn = QPushButton('Radio Off (PS0)'); self.off_btn.clicked.connect(self._radio_off)
+        self.off_btn.setToolTip('Power the K3 off. It powers back on when you reconnect.')
+        row.addWidget(self.connect_btn2); row.addWidget(self.off_btn); row.addStretch(1)
+        lay.addLayout(row)
+        lay.addStretch(1)
+        return w
+
+    # ---------- settings persistence ----------
+    def _restore_settings(self):
+        s = self.settings
+        # migrate an older "ip:port" address if present
+        old = s.value('addr', '')
+        ip, port = old, s.value('port', '45025')
+        if old and ':' in old:
+            ip, port = old.rsplit(':', 1)
+        self.ip_edit.setText(s.value('ip', ip or ''))
+        self.port_edit.setText(str(s.value('port', port) or '45025'))
+        self.pw_edit.setText(s.value('pw', ''))
+        if s.value('vox', 'false') in (True, 'true'):
+            self.send_mode_btn.setChecked(True)
+        # audio
+        self._restore_combo(self.out_combo, s.value('out_device', -1))
+        self._restore_combo(self.in_combo, s.value('in_device', -1))
+        self.vol.setValue(int(s.value('volume', 100)))
+        self.mute_btn.setChecked(s.value('muted', 'false') in (True, 'true'))
+        self.jitter_spin.setValue(int(s.value('jitter_ms', 100)))
+        self._restore_combo(self.lat_combo, s.value('latency', None))
+        # bridge
+        self.npty_spin.setValue(int(s.value('bridge_ptys', 2)))
+        self.tcp_btn.setChecked(s.value('bridge_tcp', 'false') in (True, 'true'))
+        self.tcp_port.setValue(int(s.value('bridge_port', 7373)))
+        self._set_atu_display()
+        self._update_addr_lbl()
+
+    def _restore_combo(self, combo, value):
+        if value in (None, -1, '-1', ''):
+            combo.setCurrentIndex(0); return
+        try:
+            value = int(value)
+        except (ValueError, TypeError):
+            pass
+        for i in range(combo.count()):
+            if combo.itemData(i) == value:
+                combo.setCurrentIndex(i); return
+
+    def _save_settings(self):
+        s = self.settings
+        s.setValue('ip', self.ip_edit.text())
+        s.setValue('port', self.port_edit.text())
+        s.setValue('pw', self.pw_edit.text())
+        s.setValue('vox', self.send_mode_btn.isChecked())
+        s.setValue('atu_inline', self._atu_inline)
+        od = self.out_combo.currentData(); idv = self.in_combo.currentData()
+        s.setValue('out_device', od if od is not None else -1)
+        s.setValue('in_device', idv if idv is not None else -1)
+        s.setValue('volume', self.vol.value())
+        s.setValue('muted', self.mute_btn.isChecked())
+        s.setValue('jitter_ms', self.jitter_spin.value())
+        s.setValue('latency', self.lat_combo.currentData() or '')
+        s.setValue('bridge_ptys', self.npty_spin.value())
+        s.setValue('bridge_tcp', self.tcp_btn.isChecked())
+        s.setValue('bridge_port', self.tcp_port.value())
+        s.sync()
+
+    # ---------- helpers ----------
+    def _set_led(self, color):
+        self.led.setStyleSheet(f'background-color: {color}; border: 1px solid #333;')
+
+    def _update_addr_lbl(self):
+        ip = self.ip_edit.text().strip() if hasattr(self, 'ip_edit') else ''
+        port = self.port_edit.text().strip() if hasattr(self, 'port_edit') else ''
+        self.addr_lbl.setText(f'{ip}:{port}' if ip else '(set radio IP in Server tab)')
+
+    def _set_connect_text(self, txt):
+        for b in self._connect_btns:
+            b.setText(txt)
+
+    def _after_change(self, cmd):
+        # Send a mode/band change, then refresh the VFOs. The K3 needs ~300 ms
+        # after a band change before it answers other commands, so delay the
+        # refresh queries or they return the pre-change frequency.
+        self.radio.send(cmd)
+        QTimer.singleShot(400, lambda: [self.radio.send(q) for q in ('FA;', 'FB;', 'MD;', 'BW;')])
+
+    def _on_send_mode(self, vox):
+        self.send_mode_btn.setText('VOX' if vox else 'PTT')
+        self.ptt_btn.setEnabled(not vox)
+        # VOX keying (continuous mic routing + K3 VOX) is wired in the sending pass.
+
+    def _on_ptt(self, on):
+        self.radio.set_ptt(on)
+        self._update_vfo_highlight()
+
+    def _on_tune(self, on):
+        if on:
+            self.radio.send('SWH16;')              # K3 TUNE: carrier + ATU tune if in-line
+            QTimer.singleShot(20000, self._tune_timeout)   # safety auto-stop
+        else:
+            self.radio.send('RX;')                 # exit TUNE
+        self._update_vfo_highlight()
+
+    def _tune_timeout(self):
+        if self.tune_btn.isChecked():
+            self.tune_btn.setChecked(False)
+            self.radio.send('RX;')
+            self._update_vfo_highlight()
+
+    # ---- ATU in-line/bypass (tracked locally; not CAT-readable) ----
+    def _on_atu_toggle(self):
+        self.radio.send('SWH19;')                  # toggle ATU in-line / bypass
+        self._atu_inline = not self._atu_inline
+        self._set_atu_display()
+        self.settings.setValue('atu_inline', self._atu_inline)
+
+    def _atu_menu(self, pos):
+        m = QMenu(self)
+        a_in = m.addAction('Mark as In-line (no command)')
+        a_out = m.addAction('Mark as Bypass (no command)')
+        act = m.exec(self.atu_btn.mapToGlobal(pos))
+        if act == a_in:
+            self._atu_inline = True
+        elif act == a_out:
+            self._atu_inline = False
+        else:
+            return
+        self._set_atu_display()
+        self.settings.setValue('atu_inline', self._atu_inline)
+
+    def _set_atu_display(self):
+        self.atu_btn.setText('ATU In' if self._atu_inline else 'ATU Out')
+        self.atu_btn.setStyleSheet(
+            'background-color: %s;' % ('limegreen' if self._atu_inline else 'gold'))
+
+    def _on_essb(self, on):
+        self.radio.send(f'ES{1 if on else 0};')
+        self.essb_btn.setText('Extended SSB (wide)' if on else 'Extended SSB (off)')
+
+    def _set_agc(self, code):
+        self.radio.send(f'GT{code};')
+        self._reflect_agc(code)
+
+    def _reflect_agc(self, code):
+        self.agc_fast.setChecked(code == AGC_FAST)
+        self.agc_slow.setChecked(code == AGC_SLOW)
+        self.agc_off.setChecked(code == AGC_OFF)
+
+    def _apply_is(self):
+        self.radio.send(f'IS {self.is_spin.value():04d};')
+
+    def _center_is(self):
+        self.radio.send('IS 9999;')
+        QTimer.singleShot(300, lambda: self.radio.send('IS;'))   # read back the new center
+
+    def _on_volume(self, v):
+        self.vol_lbl.setText(f'{v}%')
+        if self.audio:
+            self.audio.play_gain = v / 100.0
+
+    def _on_mute(self, on):
+        self.mute_btn.setText('Muted' if on else 'Mute')
+        if self.audio:
+            self.audio.muted = on
+
+    def _on_jitter(self, ms):
+        if self.audio:
+            self.audio.target = max(1, ms // 20)
+
+    def _radio_off(self):
+        if not self.radio.connected:
+            self.status.setText('Not connected.'); return
+        self.radio.send('PS0;')
+        QTimer.singleShot(400, self._disconnect)
+
+    def _disconnect(self):
+        if self.radio.connected:
+            self.toggle_connect()
+
+    def _update_vfo_highlight(self):
+        tx_vfo = 'B' if self.radio.param('FT') == '1' else 'A'
+        txing = (self.radio.ptt or getattr(self.radio.link, 'tx_tune', False) or self._tq_tx)
+        for name, wdg in (('A', self.vfoa), ('B', self.vfob)):
+            if name == tx_vfo:
+                color = '#0d47a1' if txing else '#64b5f6'   # dark blue TXing, light blue = TX VFO
+                wdg.setStyleSheet(f'background-color: {color}; border-radius: 4px;')
+            else:
+                wdg.setStyleSheet('')
+
+    def _a_to_b(self):                             # copy VFO A -> B
+        hz = self.vfoa.hz
+        self.radio.send(f'FB{hz:011d};'); self.vfob.set_hz(hz)
+
+    def _b_to_a(self):                             # copy VFO B -> A
+        hz = self.vfob.hz
+        self.radio.send(f'FA{hz:011d};'); self.vfoa.set_hz(hz)
+
+    def _swap_ab(self):                            # swap A <-> B
+        a, b = self.vfoa.hz, self.vfob.hz
+        self.radio.send(f'FA{b:011d};'); self.radio.send(f'FB{a:011d};')
+        self.vfoa.set_hz(b); self.vfob.set_hz(a)
+
+    def _rit_xit(self, base, on):
+        self.radio.send(f'{base}{1 if on else 0};'); self.radio.send('RO;')
+
+    def _fmt_off(self, hz):
+        sign = '+' if hz > 0 else '-' if hz < 0 else ''
+        return f'{sign}{abs(hz)} Hz'
+
+    def _rit_bump(self, delta):                    # 1 Hz steps via absolute RO
+        self._rit_off = max(-9999, min(9999, self._rit_off + delta))
+        s = '-' if self._rit_off < 0 else '+'
+        self.radio.send(f'RO{s}{abs(self._rit_off):04d};')
+        self.rit_off.setText(self._fmt_off(self._rit_off))
+
+    def _rit_clear(self):
+        self._rit_off = 0
+        self.radio.send('RC;')
+        self.rit_off.setText('0 Hz')
+
+    def _apply_bw(self):
+        self.radio.send(f'BW{self.bw_box.currentData() // 10:04d};')
+        self.radio.send('BW;')                     # read back the actual (quantized) value
+
+    def _apply_bw_b(self):
+        self.radio.send(f'BW${self.bw_box_b.currentData() // 10:04d};')
+        self.radio.send('BW$;')
+
+    def _set_bw_combo(self, box, hz):
+        for i in range(box.count()):
+            if box.itemData(i) == hz:
+                box.blockSignals(True); box.setCurrentIndex(i); box.blockSignals(False); return
+        items = [box.itemData(i) for i in range(box.count())]
+        idx = sum(1 for v in items if v is not None and v < hz)
+        box.blockSignals(True)
+        box.insertItem(idx, f'{hz} Hz', hz); box.setCurrentIndex(idx)
+        box.blockSignals(False)
+
+    def _on_split(self, on):
+        self.radio.send(f'FT{1 if on else 0};')
+        self.radio.params['FT'] = '1' if on else '0'   # AI2 won't echo; update locally
+        self._update_vfo_highlight()
+
+    def _set_freq(self, entry, base):
+        t = entry.text().strip()
+        try:
+            hz = int(round(float(t) * 1e6)) if '.' in t else int(t) * 1000
+        except ValueError:
+            return
+        self.radio.send(f'{base}{hz:011d};')
+        (self.vfoa if base == 'FA' else self.vfob).set_hz(hz)   # AI2 won't echo CAT sets
+        entry.clear()
+
+    # ---------- audio lifecycle ----------
+    def _make_audio(self):
+        if AudioIO is None or self.radio.link is None:
+            return
+        indev = self.in_combo.currentData()
+        outdev = self.out_combo.currentData()
+        lat = self.lat_combo.currentData()
+        frames = max(1, self.jitter_spin.value() // 20)
+        try:
+            self.audio = AudioIO(self.radio.link, mic=True, buffer_frames=frames,
+                                 in_device=indev, out_device=outdev, latency=lat,
+                                 log=lambda m: self.status.setText(str(m)))
+            self.audio.play_gain = self.vol.value() / 100.0
+            self.audio.muted = self.mute_btn.isChecked()
+        except Exception as e:
+            self.status.setText(f'Audio disabled: {e}')
+            self.audio = None
+
+    def _apply_audio(self):
+        if self.radio.connected:
+            if self.audio:
+                self.audio.close(); self.audio = None
+            self._make_audio()
+            self.status.setText('Audio reopened.')
+
+    # ---------- actions ----------
+    def toggle_connect(self):
+        if self.radio.connected:
+            if self.audio:
+                self.audio.close(); self.audio = None
+            self.radio.close()
+            self._set_connect_text('Connect'); self._set_led('grey')
+            self.status.setText('Disconnected.'); return
+        host = self.ip_edit.text().strip()
+        pw = self.pw_edit.text()
+        try:
+            base = int(self.port_edit.text().strip())
+        except ValueError:
+            base = 45025
+        if not host or not pw:
+            self.status.setText('Enter radio IP and SIP password (Server tab).')
+            self.tabs.setCurrentWidget(self.server_tab); return
+        self._save_settings()
+        self.status.setText('Connecting…')
+        self.radio.connect_radio(host, pw, (base, base + 1, base + 2))
+
+    def on_state(self, state, info=''):
+        if state == 'connected':
+            self._set_connect_text('Disconnect'); self.status.setText('Connected.')
+            if self.audio is None:
+                self._make_audio()
+        elif state in ('closed', 'error'):
+            self._set_connect_text('Connect'); self._set_led('grey')
+            self.status.setText(f'{state}: {info}' if info else state.title())
+
+    def on_param(self, base, val):
+        if base == 'FA':
+            self.vfoa.set_hz(int(val)) if val.isdigit() else None
+        elif base == 'FB':
+            self.vfob.set_hz(int(val)) if val.isdigit() else None
+        elif base == 'MD':
+            self._set_combo(self.mode_box, int(val) if val.isdigit() else None)
+        elif base == 'MD$':
+            self._set_combo(self.mode_box_b, int(val) if val.isdigit() else None)
+        elif base == 'BN':
+            self._set_combo(self.band_box, int(val) if val.isdigit() else None)
+        elif base == 'BW' and val.isdigit():
+            self._set_bw_combo(self.bw_box, int(val) * 10)
+        elif base == 'BW$' and val.isdigit():
+            self._set_bw_combo(self.bw_box_b, int(val) * 10)
+        elif base == 'RT':
+            self.rit_btn.setChecked(val == '1')
+        elif base == 'XT':
+            self.xit_btn.setChecked(val == '1')
+        elif base == 'RO' and len(val) >= 5 and val[1:].isdigit():
+            self._rit_off = -int(val[1:]) if val[0] == '-' else int(val[1:])
+            self.rit_off.setText(self._fmt_off(self._rit_off))
+        elif base == 'FT':
+            self.split_btn.setChecked(val == '1')
+            self._update_vfo_highlight()
+        elif base == 'TQ':
+            self._tq_tx = (val == '1')
+            self._update_vfo_highlight()
+        elif base == 'AG' and val.isdigit():
+            self.af.setValue(int(val))
+        elif base == 'RG' and val.isdigit():
+            self.rf.setValue(int(val))
+        elif base == 'PC' and val[:3].isdigit():
+            self.pwr.setValue(int(val[:3])); self.pwr_lbl.setText(f'PWR {int(val[:3])}')
+        elif base == 'MG' and val.isdigit():
+            self.mic.setValue(int(val))
+        elif base == 'KS' and val.isdigit():
+            self.wpm.setValue(int(val))
+        elif base == 'GT':
+            self._reflect_agc(val.strip()[:3])
+        elif base == 'IS':
+            v = val.strip()
+            if v[:1] == '9':
+                self.radio.send('IS;')             # recenter echo: ask for the resolved value
+            elif v.isdigit():
+                self.is_spin.blockSignals(True); self.is_spin.setValue(int(v)); self.is_spin.blockSignals(False)
+        elif base == 'CW' and val.strip().isdigit():
+            self.cwpitch_lbl.setText(f'{int(val.strip()) * 10} Hz')
+        elif base == 'ML' and val.isdigit():
+            self.ml.blockSignals(True); self.ml.setValue(int(val)); self.ml.blockSignals(False)
+            self.ml_lbl.setText(str(int(val)))
+        elif base == 'CP' and val.isdigit():
+            self.cmp.blockSignals(True); self.cmp.setValue(int(val)); self.cmp.blockSignals(False)
+            self.cmp_lbl.setText(str(int(val)))
+        elif base == 'ES':
+            self.essb_btn.blockSignals(True); self.essb_btn.setChecked(val == '1'); self.essb_btn.blockSignals(False)
+            self.essb_btn.setText('Extended SSB (wide)' if val == '1' else 'Extended SSB (off)')
+        elif base == 'PS':
+            self._set_led('limegreen' if val == '1' else 'red')
+        elif base == 'SM' and val.isdigit():
+            self.s_meter.setValue(min(21, int(val))); self.s_meter.setFormat(f'S {int(val)}')
+        elif base == 'BG' and val[:2].isdigit() and self._was_tx:
+            bars = int(val[:2])
+            if self._reply_tm == '1':              # ALC
+                self.alc_meter.setValue(min(7, bars)); self.alc_meter.setFormat(f'ALC {bars}')
+            else:                                  # power
+                self.pwr_meter.setValue(min(12, bars)); self.pwr_meter.setFormat(f'PWR {bars}')
+        elif base == 'SW' and val.isdigit() and self._was_tx:
+            swr = int(val) / 10.0                  # SWnnn = SWR in tenths
+            self.swr_meter.setValue(max(0, min(40, int(val) - 10)))
+            self.swr_meter.setFormat(f'SWR {swr:.1f}')
+
+    def _set_combo(self, box, data):
+        if data is None:
+            return
+        for i in range(box.count()):
+            if box.itemData(i) == data:
+                box.blockSignals(True); box.setCurrentIndex(i); box.blockSignals(False)
+                return
+
+    def _send_cw(self):
+        text = self.cw_entry.text().strip()
+        if text:
+            self.radio.send_cw(text, wpm=self.wpm.value()); self.cw_entry.clear()
+
+    def _poll_meter(self):
+        if not self.radio.connected:
+            return
+        self.radio.send('TQ;')                       # track real TX/RX (covers CW, VOX)
+        tx = self.radio.ptt or getattr(self.radio.link, 'tx_tune', False) or self._tq_tx
+        if not tx:
+            if self._was_tx:                         # just dropped to RX: clear TX meters
+                self._was_tx = False
+                for m, f in ((self.pwr_meter, 'PWR —'), (self.alc_meter, 'ALC —'),
+                             (self.swr_meter, 'SWR —')):
+                    m.setValue(0); m.setFormat(f)
+            self.radio.send('SM;')
+            return
+        if not self._was_tx:                         # entering TX: start on power
+            self._was_tx = True
+            self._meter_tick = 3
+            self.radio.send('TM0;')
+        # 4-phase cycle (timer 250 ms -> ~1 s per cycle), each TM gets a full
+        # phase to settle before BG reads it:
+        #   0 read BG=power  1 set TM1  2 read BG=ALC + read SWR  3 set TM0
+        self._meter_tick = (self._meter_tick + 1) % 4
+        p = self._meter_tick
+        if p == 0:
+            self._reply_tm = '0'; self.radio.send('BG;')
+        elif p == 1:
+            self.radio.send('TM1;')
+        elif p == 2:
+            self._reply_tm = '1'; self.radio.send('BG;'); self.radio.send('SW;')
+        else:
+            self.radio.send('TM0;')
+
+    def closeEvent(self, ev):
+        self._save_settings()
+        if self.bridge:
+            self.bridge.stop()
+        if self.audio:
+            self.audio.close()
+        self.radio.close()
+        ev.accept()
+
+
+def main():
+    app = QApplication(sys.argv)
+    win = K3Panel()
+    win.resize(470, 500)
+    win.show()
+    sys.exit(app.exec())
+
+
+if __name__ == '__main__':
+    main()
