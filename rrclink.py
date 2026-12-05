@@ -22,7 +22,7 @@ Protocol (decoded from packet captures, 2026-11-29):
              03 radio->us K3 CAT replies     05 CW key events   06 us->radio K3 CAT
 
 Use as a library (class RrcLink) or run directly for a terminal test client:
-  python3 rrclink.py 203.0.113.10            # prompts for the SIP password
+  python3 rrclink.py 209.153.83.169            # prompts for the SIP password
   RRC_PASSWORD=... python3 rrclink.py HOST --no-audio
   python3 rrclink.py --verify-digest           # check your password against the captures
 
@@ -50,10 +50,18 @@ RRC_SALT = 'x5atd'          # fixed salt prepended to the SIP password before ha
 
 
 def digest_response(password, nonce, uri, method='INVITE', user=USERNAME, realm=REALM):
-    # RemoteRig's digest is standard RFC 2617, except the "password" fed into
-    # HA1 is the fixed salt "x5atd" prepended to the configured SIP password.
-    # Recovered from the RRC-Micro client (Microbit.Main.ReInitSip) and verified
-    # against six captured logins (real password + test passwords a / b / blank).
+    # RemoteRig's digest is plain RFC 2617 (HTTP Digest, MD5):
+    #     HA1      = MD5(user ":" realm ":" password)
+    #     HA2      = MD5(method ":" uri)
+    #     response = MD5(HA1 ":" nonce ":" HA2)
+    # The ONLY twist is that the firmware uses the configured SIP password with a
+    # fixed "x5atd" prefix glued on, so a client must salt the password the same
+    # way. This matches the original author's box-side verifier
+    # (sipMsgAuthorizeResponse), which is textbook RFC 2617 and is simply handed
+    # pwd = "x5atd" + <configured password>. The salt was recovered from the
+    # RRC-Micro client (Microbit.Main.ReInitSip) and verified against six captured
+    # logins (real password + test passwords a / b / blank); the author's
+    # reference code later confirmed the algorithm is otherwise standard.
     md5 = lambda s: hashlib.md5(s.encode()).hexdigest()
     ha1 = md5(f'{user}:{realm}:{RRC_SALT}{password}')
     ha2 = md5(f'{method}:{uri}')
@@ -658,9 +666,8 @@ class AudioIO:
 
 
 # ---------------- terminal test client ----------------
-# Paste (nonce, response) pairs captured from a real login here to self-check
-# the digest against a known-good exchange. Left empty in the public repo.
-CAPTURED = []
+CAPTURED = [('a97c156f76db03fe2ed410c494322cd9', '7a93640dac240fc66b38edc3384df251'),
+            ('aba1464c647eef7ced2dcf30675622fa', 'a18250d25eaebc4356a231c13fcafe48')]
 
 
 def main():
@@ -701,7 +708,7 @@ def main():
     if a.verify_digest:
         pw = os.environ.get('RRC_PASSWORD') or getpass.getpass('SIP password: ')
         for nonce, resp in CAPTURED:
-            ok = digest_response(pw, nonce, 'sip:203.0.113.10') == resp
+            ok = digest_response(pw, nonce, 'sip:209.153.83.169') == resp
             print(f'nonce {nonce[:8]}...: {"MATCH" if ok else "no match"}')
         return
     if not a.host:
