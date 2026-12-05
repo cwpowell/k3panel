@@ -527,6 +527,7 @@ class AudioIO:
         self.np, self.link, self.target = np, link, buffer_frames
         self.buf = {}
         self.next_seq = None
+        self.primed = False                          # prime to target once, then flow
         self.lock = threading.Lock()
         self.dev_rate = RATE
         self.in_device = in_device
@@ -552,6 +553,7 @@ class AudioIO:
         except Exception:
             pass
         self.pending = np.zeros(0, dtype=np.int16)
+        self._last_sample = 0                        # continuity anchor for upsampling
         out_kw = {} if latency is None else {'latency': latency}
         self.out = sd.OutputStream(samplerate=self.dev_rate, channels=1, dtype='int16',
                                    blocksize=FRAME * self.ratio, device=out_device,
@@ -574,17 +576,32 @@ class AudioIO:
         with self.lock:
             if self.next_seq is None:
                 self.next_seq = seq
-            if ((seq - self.next_seq) & 0xffff) < 0x8000:     # not late
+            if ((seq - self.next_seq) & 0xffff) < 0x8000:     # not already played
                 self.buf[seq] = pcm
 
     def _pop(self):
         with self.lock:
-            if self.next_seq is None or (len(self.buf) < self.target and self.next_seq not in self.buf):
+            if self.next_seq is None:
+                self.primed = False
                 return None
+            if not self.primed:
+                # fill to the target depth once, then play continuously
+                if len(self.buf) < self.target:
+                    return None
+                self.primed = True
+            # catch-up: if we've fallen well behind (clock drift / a late burst),
+            # drop one frame so latency can't grow without bound
+            if len(self.buf) > self.target * 4:
+                self.buf.pop(self.next_seq, None)
+                self.next_seq = (self.next_seq + 1) & 0xffff
             pcm = self.buf.pop(self.next_seq, None)
-            self.next_seq = (self.next_seq + 1) & 0xffff
             if pcm is None and not self.buf:
-                self.next_seq = None                       # underrun: re-prime
+                self.next_seq = None                       # genuine underrun: re-prime
+                self.primed = False
+                return None
+            # advance regardless: a missing frame with later frames waiting is a
+            # single 20 ms concealment (silence), NOT a stall for the whole buffer
+            self.next_seq = (self.next_seq + 1) & 0xffff
             return pcm
 
     def _out_cb(self, outdata, frames, t, status):
@@ -600,8 +617,15 @@ class AudioIO:
         if len(x) < need:
             x = np.concatenate([x, np.zeros(need - len(x), dtype=np.int16)])
         if self.ratio > 1:
-            xs = np.arange(frames) / self.ratio
-            x = np.interp(xs, np.arange(need), x).astype(np.int16)
+            # Upsample 8 k -> dev rate. Anchor the interpolation to the previous
+            # block's last sample so there is no discontinuity at the block
+            # boundary (that seam, repeated every block, is what crackles).
+            src = np.concatenate([np.array([self._last_sample], dtype=np.int16), x])
+            xs = (np.arange(frames) + 1) / self.ratio
+            x = np.interp(xs, np.arange(len(src)), src).astype(np.int16)
+            self._last_sample = int(src[-1])
+        elif len(x):
+            self._last_sample = int(x[-1])
         # local volume / mute: affects only our playback, not the radio's AF gain
         if self.muted:
             outdata[:, 0] = 0

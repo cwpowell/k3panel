@@ -75,12 +75,26 @@ Connect. Settings persist between runs.
 - The RemoteRig login uses a proprietary digest. The transport implements it, but
   this repo contains **no** captured credentials or auth vectors.
 
+## Building standalone executables
+
+Self-contained builds (no Python install needed to run) are produced with
+PyInstaller — see `build/`:
+
+| OS      | Command                      | Output              |
+|---------|------------------------------|---------------------|
+| macOS   | `bash build/build_macos.sh`  | `dist/k3panel.app`  |
+| Windows | `build\build_windows.bat`    | `dist\k3panel.exe`  |
+| Linux   | `bash build/build_linux.sh`  | `dist/k3panel`      |
+
+Build on the target OS (PyInstaller does not cross-compile). See
+`build/README.md` for details, signing, and icons.
+
 ## Roadmap
 
 - Keying devices (MIDI / Vail / serial) and macros
 - A CW test box
-- Full VOX sending path (continuous mic routing + K3 VOX)
 - ATU in/out true-state read (the K3 exposes no CAT query for it today)
+- Operating profiles
 
 ## License
 

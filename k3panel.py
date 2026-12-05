@@ -31,6 +31,7 @@ Run:  python3 k3panel.py    (keep the RemoteRig control box OFF)
 import os
 import re
 import sys
+import time
 import threading
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -45,7 +46,7 @@ from PyQt6.QtGui import QFont                                      # noqa: E402
 from PyQt6.QtWidgets import (                                      # noqa: E402
     QApplication, QWidget, QLabel, QLineEdit, QPushButton, QSlider, QProgressBar,
     QGridLayout, QHBoxLayout, QVBoxLayout, QGroupBox, QComboBox, QTabWidget,
-    QSpinBox, QMenu)
+    QSpinBox, QMenu, QCheckBox)
 
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
@@ -160,8 +161,10 @@ class K3Radio(QObject):
     sig_param = pyqtSignal(str, str)
     sig_log = pyqtSignal(str)
 
+    # Note: AG (AF gain) is intentionally NOT queried on connect — the panel
+    # restores the operator's last AF level instead (see on_state/_restore).
     INITIAL = ('FA;', 'FB;', 'MD;', 'MD$;', 'BW;', 'BW$;', 'RT;', 'XT;', 'RO;', 'FT;',
-               'AG;', 'RG;', 'PC;', 'KS;', 'MG;', 'TM;', 'BN;', 'PS;', 'TQ;',
+               'RG;', 'PC;', 'KS;', 'MG;', 'TM;', 'BN;', 'PS;', 'TQ;',
                'GT;', 'IS;', 'CW;', 'ML;', 'CP;', 'ES;', 'IF;')
 
     def __init__(self):
@@ -283,6 +286,8 @@ class K3Panel(QWidget):
         self._was_tx = False
         self._rit_off = 0                          # RIT/XIT offset in Hz
         self._connect_btns = []
+        self._vox_keyed = False                    # True while VOX is holding the radio keyed
+        self._vox_deadline = 0.0                   # hang timer
         # ATU in-line/bypass is not readable over CAT, so we track it ourselves
         # and remember it between runs.
         self._atu_inline = self.settings.value('atu_inline', 'true') in (True, 'true')
@@ -298,12 +303,15 @@ class K3Panel(QWidget):
         self.meter_timer.timeout.connect(self._poll_meter)
         self.meter_timer.start(250)
 
+        self.vox_timer = QTimer(self)              # fast: mic level + VOX decision
+        self.vox_timer.timeout.connect(self._vox_tick)
+        self.vox_timer.start(50)
+
     # ---------- top-level layout ----------
     def _build_ui(self):
         root = QVBoxLayout(self)
         root.setContentsMargins(6, 4, 6, 4)
         root.setSpacing(4)
-        root.addLayout(self._top_strip())
 
         self.tabs = QTabWidget()
         self.radio_tab = self._radio_tab()
@@ -320,18 +328,18 @@ class K3Panel(QWidget):
         self.tabs.addTab(self.server_tab, 'Server')
         root.addWidget(self.tabs)
 
+        root.addLayout(self._bottom_strip())      # Power + Connect, under the tabs
         self.status = QLabel('Not connected.')
         root.addWidget(self.status)
-        self._update_addr_lbl()
 
-    def _top_strip(self):
+    def _bottom_strip(self):
         bar = QHBoxLayout()
-        self.led = QLabel('  '); self.led.setFixedWidth(20); self._set_led('grey')
-        self.addr_lbl = QLabel('')
+        self.led = QLabel(); self.led.setFixedSize(16, 16); self._set_led('grey')
         self.connect_btn = QPushButton('Connect'); self.connect_btn.clicked.connect(self.toggle_connect)
         self._connect_btns.append(self.connect_btn)
-        bar.addWidget(QLabel('Pwr:')); bar.addWidget(self.led)
-        bar.addWidget(self.addr_lbl, 1)
+        bar.addWidget(self.led)
+        bar.addWidget(QLabel('POWER'))
+        bar.addStretch(1)
         bar.addWidget(self.connect_btn)
         return bar
 
@@ -573,6 +581,31 @@ class K3Panel(QWidget):
         self.mic.sliderReleased.connect(lambda: self.radio.send(f'MG{self.mic.value():03d};'))
         cgl.addWidget(QLabel('Mic gain (MG)'), 1, 0); cgl.addWidget(self.mic, 1, 1); cgl.addWidget(self.mic_lbl, 1, 2)
         lay.addWidget(cg)
+
+        vg = QGroupBox('VOX (software) / mic monitor')
+        vl = QGridLayout(vg)
+        self.miclevel = self._bar(100, 'Mic %p%')
+        vl.addWidget(QLabel('Mic level'), 0, 0); vl.addWidget(self.miclevel, 0, 1, 1, 2)
+        self.vox_thresh = QSlider(Qt.Orientation.Horizontal); self.vox_thresh.setRange(0, 100); self.vox_thresh.setValue(20)
+        self.vox_thresh_lbl = QLabel('20')
+        self.vox_thresh.valueChanged.connect(lambda v: self.vox_thresh_lbl.setText(str(v)))
+        vl.addWidget(QLabel('VOX threshold'), 1, 0); vl.addWidget(self.vox_thresh, 1, 1); vl.addWidget(self.vox_thresh_lbl, 1, 2)
+        self.vox_hang = QSlider(Qt.Orientation.Horizontal); self.vox_hang.setRange(100, 3000)
+        self.vox_hang.setSingleStep(100); self.vox_hang.setValue(600)
+        self.vox_hang_lbl = QLabel('600 ms')
+        self.vox_hang.valueChanged.connect(lambda v: self.vox_hang_lbl.setText(f'{v} ms'))
+        vl.addWidget(QLabel('VOX hang'), 2, 0); vl.addWidget(self.vox_hang, 2, 1); vl.addWidget(self.vox_hang_lbl, 2, 2)
+        self.swmic = QSlider(Qt.Orientation.Horizontal); self.swmic.setRange(0, 300); self.swmic.setValue(100)
+        self.swmic_lbl = QLabel('100%')
+        self.swmic.valueChanged.connect(self._on_swmic)
+        vl.addWidget(QLabel('TX audio gain'), 3, 0); vl.addWidget(self.swmic, 3, 1); vl.addWidget(self.swmic_lbl, 3, 2)
+        voxnote = QLabel('Pick PTT or VOX on the Radio tab. In VOX, speaking keys the radio '
+                         'when the mic level crosses the threshold and unkeys after the hang '
+                         'time. "TX audio gain" boosts the mic in software (independent of the '
+                         'radio mic gain) — use it to get the level into the threshold.')
+        voxnote.setStyleSheet('color: gray;'); voxnote.setWordWrap(True)
+        vl.addWidget(voxnote, 4, 0, 1, 3)
+        lay.addWidget(vg)
         lay.addStretch(1)
         return w
 
@@ -615,16 +648,32 @@ class K3Panel(QWidget):
         buf = QGroupBox('Buffering')
         bg = QGridLayout(buf)
         self.jitter_spin = QSpinBox(); self.jitter_spin.setRange(20, 400); self.jitter_spin.setSingleStep(20)
-        self.jitter_spin.setSuffix(' ms'); self.jitter_spin.setValue(100)
+        self.jitter_spin.setSuffix(' ms'); self.jitter_spin.setValue(60)
         self.jitter_spin.valueChanged.connect(self._on_jitter)
         self.lat_combo = QComboBox()
         self.lat_combo.addItem('Default', None); self.lat_combo.addItem('Low', 'low'); self.lat_combo.addItem('High', 'high')
         bg.addWidget(QLabel('Jitter buffer'), 0, 0); bg.addWidget(self.jitter_spin, 0, 1)
         bg.addWidget(QLabel('Output latency'), 1, 0); bg.addWidget(self.lat_combo, 1, 1)
-        lnote = QLabel('Jitter buffer applies live; latency applies on Apply / reconnect.')
+        lnote = QLabel('Jitter buffer applies live; latency applies on Apply / reconnect. '
+                       'Lower = less delay but less tolerance for network jitter.')
         lnote.setStyleSheet('color: gray;'); lnote.setWordWrap(True)
         bg.addWidget(lnote, 2, 0, 1, 2)
         lay.addWidget(buf)
+
+        key = QGroupBox('Default keying by mode (VOX when checked, else PTT)')
+        kg = QGridLayout(key)
+        self.vox_cw = QCheckBox('CW'); self.vox_cw.setChecked(True)
+        self.vox_ssb = QCheckBox('SSB')
+        self.vox_data = QCheckBox('Data')
+        self.vox_amfm = QCheckBox('AM/FM')
+        for i, cb in enumerate((self.vox_cw, self.vox_ssb, self.vox_data, self.vox_amfm)):
+            kg.addWidget(cb, 0, i)
+            cb.toggled.connect(lambda _=False: self._apply_keying_for_mode())
+        knote = QLabel('On connect and whenever the mode changes, the PTT/VOX switch '
+                       'on the Radio tab is set from this. You can still flip it manually.')
+        knote.setStyleSheet('color: gray;'); knote.setWordWrap(True)
+        kg.addWidget(knote, 1, 0, 1, 4)
+        lay.addWidget(key)
         lay.addStretch(1)
         return w
 
@@ -699,10 +748,8 @@ class K3Panel(QWidget):
         box = QGroupBox('RemoteRig / radio connection')
         grid = QGridLayout(box)
         self.ip_edit = QLineEdit(); self.ip_edit.setPlaceholderText('radio-side RRC IP')
-        self.ip_edit.textChanged.connect(self._update_addr_lbl)
         self.port_edit = QLineEdit('45025'); self.port_edit.setPlaceholderText('starting port')
         self.port_edit.setFixedWidth(90)
-        self.port_edit.textChanged.connect(self._update_addr_lbl)
         self.pw_edit = QLineEdit(); self.pw_edit.setPlaceholderText('SIP password')
         self.pw_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.show_pw = QPushButton('Show'); self.show_pw.setCheckable(True); self.show_pw.setFixedWidth(54)
@@ -735,21 +782,27 @@ class K3Panel(QWidget):
         self.ip_edit.setText(s.value('ip', ip or ''))
         self.port_edit.setText(str(s.value('port', port) or '45025'))
         self.pw_edit.setText(s.value('pw', ''))
-        if s.value('vox', 'false') in (True, 'true'):
-            self.send_mode_btn.setChecked(True)
+        # keying default per mode (CW -> VOX, SSB -> PTT, ...)
+        self.vox_cw.setChecked(s.value('vox_cw', 'true') in (True, 'true'))
+        self.vox_ssb.setChecked(s.value('vox_ssb', 'false') in (True, 'true'))
+        self.vox_data.setChecked(s.value('vox_data', 'false') in (True, 'true'))
+        self.vox_amfm.setChecked(s.value('vox_amfm', 'false') in (True, 'true'))
         # audio
+        self.af.setValue(int(s.value('af', 180)))                 # restore last AF level
         self._restore_combo(self.out_combo, s.value('out_device', -1))
         self._restore_combo(self.in_combo, s.value('in_device', -1))
         self.vol.setValue(int(s.value('volume', 100)))
         self.mute_btn.setChecked(s.value('muted', 'false') in (True, 'true'))
-        self.jitter_spin.setValue(int(s.value('jitter_ms', 100)))
+        self.jitter_spin.setValue(int(s.value('jitter_ms', 60)))
         self._restore_combo(self.lat_combo, s.value('latency', None))
         # bridge
         self.npty_spin.setValue(int(s.value('bridge_ptys', 2)))
         self.tcp_btn.setChecked(s.value('bridge_tcp', 'false') in (True, 'true'))
         self.tcp_port.setValue(int(s.value('bridge_port', 7373)))
+        self.vox_thresh.setValue(int(s.value('vox_thresh', 20)))
+        self.vox_hang.setValue(int(s.value('vox_hang', 600)))
+        self.swmic.setValue(int(s.value('sw_mic', 100)))
         self._set_atu_display()
-        self._update_addr_lbl()
 
     def _restore_combo(self, combo, value):
         if value in (None, -1, '-1', ''):
@@ -767,8 +820,12 @@ class K3Panel(QWidget):
         s.setValue('ip', self.ip_edit.text())
         s.setValue('port', self.port_edit.text())
         s.setValue('pw', self.pw_edit.text())
-        s.setValue('vox', self.send_mode_btn.isChecked())
         s.setValue('atu_inline', self._atu_inline)
+        s.setValue('vox_cw', self.vox_cw.isChecked())
+        s.setValue('vox_ssb', self.vox_ssb.isChecked())
+        s.setValue('vox_data', self.vox_data.isChecked())
+        s.setValue('vox_amfm', self.vox_amfm.isChecked())
+        s.setValue('af', self.af.value())
         od = self.out_combo.currentData(); idv = self.in_combo.currentData()
         s.setValue('out_device', od if od is not None else -1)
         s.setValue('in_device', idv if idv is not None else -1)
@@ -779,16 +836,16 @@ class K3Panel(QWidget):
         s.setValue('bridge_ptys', self.npty_spin.value())
         s.setValue('bridge_tcp', self.tcp_btn.isChecked())
         s.setValue('bridge_port', self.tcp_port.value())
+        s.setValue('vox_thresh', self.vox_thresh.value())
+        s.setValue('vox_hang', self.vox_hang.value())
+        s.setValue('sw_mic', self.swmic.value())
         s.sync()
 
     # ---------- helpers ----------
     def _set_led(self, color):
-        self.led.setStyleSheet(f'background-color: {color}; border: 1px solid #333;')
-
-    def _update_addr_lbl(self):
-        ip = self.ip_edit.text().strip() if hasattr(self, 'ip_edit') else ''
-        port = self.port_edit.text().strip() if hasattr(self, 'port_edit') else ''
-        self.addr_lbl.setText(f'{ip}:{port}' if ip else '(set radio IP in Server tab)')
+        # round POWER indicator: green = radio on, red = off, grey = disconnected
+        self.led.setStyleSheet(
+            f'background-color: {color}; border: 1px solid #333; border-radius: 8px;')
 
     def _set_connect_text(self, txt):
         for b in self._connect_btns:
@@ -804,7 +861,55 @@ class K3Panel(QWidget):
     def _on_send_mode(self, vox):
         self.send_mode_btn.setText('VOX' if vox else 'PTT')
         self.ptt_btn.setEnabled(not vox)
-        # VOX keying (continuous mic routing + K3 VOX) is wired in the sending pass.
+        if not vox and self._vox_keyed:            # leaving VOX while keyed: drop TX
+            self._vox_keyed = False
+            self.radio.set_ptt(False)
+            self._update_vfo_highlight()
+
+    def _apply_keying_for_mode(self):
+        """Set the PTT/VOX switch from the per-mode defaults (Audio tab)."""
+        md = self.radio.param('MD')
+        if not md or not md[:1].isdigit():
+            return
+        code = int(md[:1])
+        if code in (3, 7):          # CW, CW-R
+            want = self.vox_cw.isChecked()
+        elif code in (1, 2):        # LSB, USB
+            want = self.vox_ssb.isChecked()
+        elif code in (6, 9):        # DATA, DATA-R
+            want = self.vox_data.isChecked()
+        elif code in (4, 5):        # FM, AM
+            want = self.vox_amfm.isChecked()
+        else:
+            return
+        if self.send_mode_btn.isChecked() != want:
+            self.send_mode_btn.setChecked(want)
+
+    def _vox_tick(self):
+        """Fast poll: update the mic meter, and in VOX mode key/unkey the radio
+        from the computer mic level with a hang time."""
+        link = self.radio.link
+        lvl = getattr(link, 'mic_level', 0) if link else 0
+        if hasattr(self, 'miclevel'):
+            self.miclevel.setValue(lvl)
+        if not (self.radio.connected and link and self.send_mode_btn.isChecked()):
+            return
+        now = time.monotonic()
+        if lvl >= self.vox_thresh.value():
+            self._vox_deadline = now + self.vox_hang.value() / 1000.0
+            if not self._vox_keyed:
+                self._vox_keyed = True
+                self.radio.set_ptt(True)
+                self._update_vfo_highlight()
+        elif self._vox_keyed and now >= self._vox_deadline:
+            self._vox_keyed = False
+            self.radio.set_ptt(False)
+            self._update_vfo_highlight()
+
+    def _on_swmic(self, v):
+        self.swmic_lbl.setText(f'{v}%')
+        if self.radio.link:
+            self.radio.link.mic_gain = v / 100.0
 
     def _on_ptt(self, on):
         self.radio.set_ptt(on)
@@ -976,10 +1081,16 @@ class K3Panel(QWidget):
         outdev = self.out_combo.currentData()
         lat = self.lat_combo.currentData()
         frames = max(1, self.jitter_spin.value() // 20)
+        kw = dict(mic=True, buffer_frames=frames, in_device=indev, out_device=outdev,
+                  log=lambda m: self.status.setText(str(m)))
         try:
-            self.audio = AudioIO(self.radio.link, mic=True, buffer_frames=frames,
-                                 in_device=indev, out_device=outdev, latency=lat,
-                                 log=lambda m: self.status.setText(str(m)))
+            try:
+                self.audio = AudioIO(self.radio.link, latency=lat, **kw)
+            except TypeError:
+                # an older rrclink.py that predates the latency argument: still
+                # give audio, just without the latency hint
+                self.audio = AudioIO(self.radio.link, **kw)
+                self.status.setText('Audio on — update rrclink.py for latency control.')
             self.audio.play_gain = self.vol.value() / 100.0
             self.audio.muted = self.mute_btn.isChecked()
         except Exception as e:
@@ -1019,6 +1130,9 @@ class K3Panel(QWidget):
             self._set_connect_text('Disconnect'); self.status.setText('Connected.')
             if self.audio is None:
                 self._make_audio()
+            if self.radio.link:
+                self.radio.link.mic_gain = self.swmic.value() / 100.0
+            self.radio.send(f'AG{self.af.value():03d};')   # restore last AF level
         elif state in ('closed', 'error'):
             self._set_connect_text('Connect'); self._set_led('grey')
             self.status.setText(f'{state}: {info}' if info else state.title())
@@ -1030,6 +1144,7 @@ class K3Panel(QWidget):
             self.vfob.set_hz(int(val)) if val.isdigit() else None
         elif base == 'MD':
             self._set_combo(self.mode_box, int(val) if val.isdigit() else None)
+            self._apply_keying_for_mode()          # CW -> VOX, SSB -> PTT, etc.
         elif base == 'MD$':
             self._set_combo(self.mode_box_b, int(val) if val.isdigit() else None)
         elif base == 'BN':
