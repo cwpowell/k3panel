@@ -32,14 +32,14 @@ jobs:
           path: dist/k3panel-linux-x86_64.tar.gz
 
   macos:
+    # Apple-Silicon only. Intel (macos-13) runners are not offered on every
+    # account; add that entry back to the matrix if yours provides them.
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-14   # Apple Silicon
+          - runner: macos-15   # Apple Silicon
             arch: arm64
-          - runner: macos-13   # Intel
-            arch: x86_64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -81,7 +81,13 @@ jobs:
         run: choco install innosetup --no-progress -y
       - name: Build installer
         shell: pwsh
-        run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" build\windows\k3panel.iss'
+        run: |
+          $iscc = Get-ChildItem "C:\Program Files*\Inno Setup 6\ISCC.exe" -ErrorAction SilentlyContinue |
+                  Select-Object -First 1
+          if (-not $iscc) { throw "ISCC.exe not found after installing Inno Setup" }
+          Write-Host "Using $($iscc.FullName)"
+          & $iscc.FullName build\windows\k3panel.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
       - uses: actions/upload-artifact@v4
         with:
           name: k3panel-windows-setup

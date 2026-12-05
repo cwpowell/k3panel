@@ -5,23 +5,22 @@
 #   Linux   -> dist/k3panel       (onefile)
 #
 # Run from the repo root:  pyinstaller --noconfirm --clean build/k3panel.spec
+import os
 import sys
-from PyInstaller.utils.hooks import collect_all
 
-datas, binaries, hiddenimports = [], [], ['catbridge', 'rrclink']
-# bundle PortAudio (sounddevice) and numpy fully so nothing is needed at runtime
-for pkg in ('sounddevice', 'numpy'):
-    d, b, h = collect_all(pkg)
-    datas += d
-    binaries += b
-    hiddenimports += h
+# PyInstaller resolves Analysis paths relative to THIS spec's folder (build/),
+# so anchor everything to the repo root one level up.
+ROOT = os.path.abspath(os.path.join(SPECPATH, os.pardir))
 
+# numpy, sounddevice (incl. its PortAudio binary) and PyQt6 are handled by
+# PyInstaller's built-in / contrib hooks; we only need to name our own modules
+# (catbridge is imported lazily, so it must be listed explicitly).
 a = Analysis(
-    ['k3panel.py'],
-    pathex=['.'],
-    binaries=binaries,
-    datas=datas,
-    hiddenimports=hiddenimports,
+    [os.path.join(ROOT, 'k3panel.py')],
+    pathex=[ROOT],
+    binaries=[],
+    datas=[],
+    hiddenimports=['catbridge', 'rrclink', 'sounddevice', 'numpy'],
     hookspath=[],
     runtime_hooks=[],
     excludes=[],

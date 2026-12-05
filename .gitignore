@@ -21,3 +21,8 @@ env/
 # Local credentials / settings dumps
 *.secret
 settings.local.*
+
+# PyInstaller build outputs
+/dist/
+/build/k3panel/
+*.toc
