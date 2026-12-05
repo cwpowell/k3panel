@@ -1,5 +1,38 @@
 # Building self-contained k3panel releases
 
+## Automated builds (GitHub Actions)
+
+The `Build installers` workflow (`.github/workflows/build.yml`) builds everything
+on GitHub's runners — no local toolchain needed:
+
+| Platform            | Artifact                         |
+|---------------------|----------------------------------|
+| Linux               | `k3panel-linux-x86_64.tar.gz`    |
+| macOS (Apple-Si)    | `k3panel-macos-arm64.dmg`        |
+| macOS (Intel)       | `k3panel-macos-x86_64.dmg`       |
+| Windows             | `k3panel-setup.exe` (Inno Setup) |
+
+Run it manually once it's on the default branch:
+
+```bash
+gh workflow run "Build installers"
+gh run watch           # follow progress
+gh run download        # pull the built artifacts to the current folder
+```
+
+Or cut a release — tag a version and the workflow attaches all artifacts to a
+GitHub Release automatically:
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+The sections below are for building manually on your own machine instead.
+
+---
+
+# Building locally
+
 These scripts use **PyInstaller** to bundle Python, PyQt6, numpy, sounddevice
 (PortAudio), and the k3panel sources into one self-contained artifact per OS:
 
