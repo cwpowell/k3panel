@@ -1,13 +1,44 @@
 name: Build installers
 
-# Trigger manually (gh workflow run "Build installers") or on a version tag.
+# Fires:
+#   - push to main : if __version__ in k3panel.py has no tag yet, build AND
+#                    auto-create tag vX.Y.Z + a GitHub Release.
+#   - push of a vX.Y.Z tag : build and release for that tag.
+#   - manually (gh workflow run "Build installers") : build artifacts only.
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     tags: ['v*']
 
 jobs:
+  # Decide the version and whether a release is due (version has no tag yet).
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag_exists: ${{ steps.v.outputs.tag_exists }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        shell: bash
+        run: |
+          ver=$(grep -oE "__version__[[:space:]]*=[[:space:]]*'[^']+'" k3panel.py \
+                | grep -oE "[0-9]+\.[0-9]+\.[0-9]+" | head -1)
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags origin "refs/tags/v$ver" >/dev/null 2>&1; then
+            echo "tag_exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag_exists=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "version $ver ; tag_exists check done"
+
   linux:
+    needs: check
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.ref, 'refs/tags/v') ||
+      needs.check.outputs.tag_exists == 'false'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -32,6 +63,11 @@ jobs:
           path: dist/k3panel-linux-x86_64.tar.gz
 
   macos:
+    needs: check
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.ref, 'refs/tags/v') ||
+      needs.check.outputs.tag_exists == 'false'
     # Apple-Silicon only. Intel (macos-13) runners are not offered on every
     # account; add that entry back to the matrix if yours provides them.
     strategy:
@@ -65,6 +101,11 @@ jobs:
           path: dist/k3panel-macos-${{ matrix.arch }}.dmg
 
   windows:
+    needs: check
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.ref, 'refs/tags/v') ||
+      needs.check.outputs.tag_exists == 'false'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -85,18 +126,23 @@ jobs:
           $iscc = Get-ChildItem "C:\Program Files*\Inno Setup 6\ISCC.exe" -ErrorAction SilentlyContinue |
                   Select-Object -First 1
           if (-not $iscc) { throw "ISCC.exe not found after installing Inno Setup" }
-          Write-Host "Using $($iscc.FullName)"
-          & $iscc.FullName build\windows\k3panel.iss
+          # match the installer version to the app's __version__
+          $ver = (Select-String -Path k3panel.py -Pattern "__version__\s*=\s*'([^']+)'").Matches[0].Groups[1].Value
+          Write-Host "Using $($iscc.FullName) ; version $ver"
+          & $iscc.FullName "/DMyAppVersion=$ver" build\windows\k3panel.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
       - uses: actions/upload-artifact@v4
         with:
           name: k3panel-windows-setup
           path: installer/k3panel-setup.exe
 
-  # On a version tag (v1.2.3), gather everything into a GitHub Release.
+  # Publish a GitHub Release on a version tag, OR on a main push whose
+  # __version__ has no tag yet (auto-tag). Not on manual runs.
   release:
-    needs: [linux, macos, windows]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [check, linux, macos, windows]
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'push' && needs.check.outputs.tag_exists == 'false')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -106,4 +152,6 @@ jobs:
           path: artifacts
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ needs.check.outputs.version }}
+          name: v${{ needs.check.outputs.version }}
           files: artifacts/**/*

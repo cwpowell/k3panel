@@ -5,6 +5,14 @@ MAJOR.MINOR.PATCH. The running version is shown in the window title and on the
 Server tab, and is the single source in `k3panel.py` (`__version__`) that the
 build scripts read.
 
+## [0.2.1] - 2026-12-06
+
+Fixed
+- SWR spurious reading at key-up/key-down persisted with the power gate alone
+  (power is already registering during the ramp). Now also rejected by a short
+  settle window after key-up and by discarding the near-max artifact value
+  (≥15:1), while genuine high-but-real SWR (e.g. 4.5:1) still displays.
+
 ## [0.2.0] - 2026-12-06
 
 Added
