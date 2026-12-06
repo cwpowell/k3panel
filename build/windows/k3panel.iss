@@ -3,7 +3,10 @@
 ; produces dist\k3panel.exe. Paths are relative to the repo root (SourceDir).
 
 #define MyAppName "k3panel"
-#define MyAppVersion "0.1.0"
+; Version may be overridden from the build: ISCC /DMyAppVersion=1.2.3 ...
+#ifndef MyAppVersion
+  #define MyAppVersion "0.2.0"
+#endif
 #define MyAppPublisher "NK8O"
 #define MyAppExeName "k3panel.exe"
 

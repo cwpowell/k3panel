@@ -129,7 +129,7 @@ class CatBridge:
             self._tcp_clients.clear()
 
     # ---------- client -> radio ----------
-    def _dispatch(self, cmds):
+    def _dispatch(self, cmds, origin):
         for c in cmds:
             s = c.decode('latin1', 'ignore')
             u = (s[:-1] if s.endswith(';') else s).upper()
@@ -138,7 +138,7 @@ class CatBridge:
             elif u == 'RX':
                 self.set_ptt(False)
             elif s:
-                self.send_cat(s)
+                self.send_cat(s, origin)       # tagged so the reply comes back here
 
     def _pty_loop(self):
         import select
@@ -160,7 +160,7 @@ class CatBridge:
                 bufs[fd] = bufs.get(fd, b'') + data
                 cmds, bufs[fd] = split_cmds(bufs[fd])
                 if cmds:
-                    self._dispatch(cmds)
+                    self._dispatch(cmds, fd)
 
     def _tcp_accept(self):
         while self.running and self._tcp:
@@ -184,7 +184,7 @@ class CatBridge:
             buf += data
             cmds, buf = split_cmds(buf)
             if cmds:
-                self._dispatch(cmds)
+                self._dispatch(cmds, conn)
         with self._lock:
             if conn in self._tcp_clients:
                 self._tcp_clients.remove(conn)
@@ -193,25 +193,23 @@ class CatBridge:
         except Exception:
             pass
 
-    # ---------- radio -> clients ----------
-    def on_reply(self, reply):
-        """Broadcast a radio CAT reply (str, ';'-terminated) to every client.
-        Called from the radio receive thread; must never block."""
+    # ---------- radio -> one client ----------
+    def deliver(self, origin, reply):
+        """Send a CAT reply back to ONLY the client that asked for it. `origin`
+        is the pty master fd (int) or the client socket. Called from the radio
+        receive thread; must never block."""
         if not self.running:
             return
         data = reply.encode('latin1', 'ignore')
-        for mfd in list(self._ptys):
+        if isinstance(origin, int):            # a pty master fd
+            if origin in self._ptys:
+                try:
+                    os.write(origin, data)
+                except Exception:
+                    pass                       # buffer full / no reader: drop
+        else:                                  # a TCP client socket
             try:
-                os.write(mfd, data)
-            except OSError:
-                pass                       # buffer full / no reader: drop
-            except Exception:
-                pass
-        with self._lock:
-            clients = list(self._tcp_clients)
-        for c in clients:
-            try:
-                c.sendall(data)
+                origin.sendall(data)
             except Exception:
                 pass
 

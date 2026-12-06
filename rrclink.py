@@ -22,7 +22,7 @@ Protocol (decoded from packet captures, 2026-11-29):
              03 radio->us K3 CAT replies     05 CW key events   06 us->radio K3 CAT
 
 Use as a library (class RrcLink) or run directly for a terminal test client:
-  python3 rrclink.py 209.153.83.169            # prompts for the SIP password
+  python3 rrclink.py 203.0.113.10            # prompts for the SIP password
   RRC_PASSWORD=... python3 rrclink.py HOST --no-audio
   python3 rrclink.py --verify-digest           # check your password against the captures
 
@@ -551,10 +551,14 @@ class AudioIO:
             self.dev_rate = 48000
         self.ratio = self.dev_rate // RATE
         link.mic_level = 0                           # 0-100, peak of captured mic audio
-        # report the devices actually in use
+        # record + report the devices actually in use (so the UI can show them)
+        self.out_name = '?'
+        self.in_name = '?'
         try:
             ii = sd.query_devices(in_device if in_device is not None else sd.default.device[0])
             oo = sd.query_devices(out_device if out_device is not None else sd.default.device[1])
+            self.out_name = oo['name']
+            self.in_name = ii['name']
             log(f'Audio out: {oo["name"]}')
             if mic:
                 log(f'Audio in:  {ii["name"]}')
@@ -666,8 +670,9 @@ class AudioIO:
 
 
 # ---------------- terminal test client ----------------
-CAPTURED = [('a97c156f76db03fe2ed410c494322cd9', '7a93640dac240fc66b38edc3384df251'),
-            ('aba1464c647eef7ced2dcf30675622fa', 'a18250d25eaebc4356a231c13fcafe48')]
+# Paste (nonce, response) pairs captured from a real login here to self-check
+# the digest against a known-good exchange. Left empty in the public repo.
+CAPTURED = []
 
 
 def main():
@@ -708,7 +713,7 @@ def main():
     if a.verify_digest:
         pw = os.environ.get('RRC_PASSWORD') or getpass.getpass('SIP password: ')
         for nonce, resp in CAPTURED:
-            ok = digest_response(pw, nonce, 'sip:209.153.83.169') == resp
+            ok = digest_response(pw, nonce, 'sip:203.0.113.10') == resp
             print(f'nonce {nonce[:8]}...: {"MATCH" if ok else "no match"}')
         return
     if not a.host:

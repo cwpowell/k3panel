@@ -12,6 +12,12 @@ import sys
 # so anchor everything to the repo root one level up.
 ROOT = os.path.abspath(os.path.join(SPECPATH, os.pardir))
 
+# Read the single-source version straight out of k3panel.py.
+import re as _re
+_src = open(os.path.join(ROOT, 'k3panel.py'), encoding='utf-8').read()
+_m = _re.search(r"__version__\s*=\s*'([^']+)'", _src)
+VERSION = _m.group(1) if _m else '0.0.0'
+
 # numpy, sounddevice (incl. its PortAudio binary) and PyQt6 are handled by
 # PyInstaller's built-in / contrib hooks; we only need to name our own modules
 # (catbridge is imported lazily, so it must be listed explicitly).
@@ -42,7 +48,8 @@ if sys.platform == 'darwin':
             'NSMicrophoneUsageDescription':
                 'k3panel streams your microphone to the radio for SSB/FM and '
                 'digital-mode transmit.',
-            'CFBundleShortVersionString': '0.1.0',
+            'CFBundleShortVersionString': VERSION,
+            'CFBundleVersion': VERSION,
         },
     )
 else:

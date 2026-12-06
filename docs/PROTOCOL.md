@@ -18,16 +18,30 @@ used:
 
 ## SIP authentication (the proprietary bit)
 
-The RRC uses SIP digest auth, but with a vendor salt. The HA1 is:
+The RRC uses **standard RFC 2617 HTTP Digest (MD5)** — the only non-standard part
+is a fixed `x5atd` prefix glued onto the configured password:
 
 ```
-HA1 = MD5("1258:microbit:" + SALT + password)        SALT = "x5atd"
+HA1      = MD5(user ":" realm ":" "x5atd" + password)   user = 1258, realm = microbit
+HA2      = MD5(method ":" uri)
+response = MD5(HA1 ":" nonce ":" HA2)
 ```
 
-i.e. user = `1258`, realm = `microbit`, and the password is prefixed with the
-constant salt `x5atd` before hashing. HA2 and the final response follow standard
-RFC 2617 digest. This salt was recovered by decompiling the RRCMicro .NET client;
-it is the one piece that stops a stock SIP stack from authenticating.
+So the firmware runs textbook digest, but with `pwd = "x5atd" + <configured
+password>`. A client must salt its password identically; without that prefix a
+stock SIP stack computes a different HA1 and authentication fails.
+
+How this was established:
+
+1. The salt `x5atd` was recovered by decompiling the RRC-Micro .NET client
+   (`Microbit.Main.ReInitSip`).
+2. It was verified against six captured logins (the real password plus test
+   passwords `a`, `b`, and blank).
+3. The RemoteRig author's own box-side verifier (`sipMsgAuthorizeResponse`)
+   later confirmed the algorithm is plain RFC 2617: it computes
+   `HA1 = MD5(user ":" realm ":" pwd)` and is simply handed the already-prefixed
+   password. The reverse-engineered salt and the reference code are two halves of
+   the same picture.
 
 ## Control channel (port P+2)
 

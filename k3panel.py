@@ -48,6 +48,10 @@ from PyQt6.QtWidgets import (                                      # noqa: E402
     QGridLayout, QHBoxLayout, QVBoxLayout, QGroupBox, QComboBox, QTabWidget,
     QSpinBox, QMenu, QCheckBox)
 
+# Single source of truth for the app version. The window title shows it, the
+# Server tab shows it, and the build scripts read it from here (see build/).
+__version__ = '0.2.1'
+
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
 MODES = [('LSB', 1), ('USB', 2), ('CW', 3), ('CW-R', 7),
@@ -167,21 +171,35 @@ class K3Radio(QObject):
                'RG;', 'PC;', 'KS;', 'MG;', 'TM;', 'BN;', 'PS;', 'TQ;',
                'GT;', 'IS;', 'CW;', 'ML;', 'CP;', 'ES;', 'IF;')
 
+    # Pure-mnemonic commands (no data) that still DON'T get a reply from the K3.
+    NO_REPLY = {'TX', 'RX', 'UP', 'DN', 'RC', 'RU', 'RD'}
+    # A query is a bare mnemonic with no value: letters (+ optional $), OR the
+    # K2/K3 extended-mode commands whose mnemonic itself contains a digit.
+    QUERY_KEY_RE = re.compile(r'^([A-Z]+\$?|K2|K3)$')
+
     def __init__(self):
         super().__init__()
         self.link = None
         self.params = {}
         self.connected = False
         self.ptt = False
-        self.cat_listeners = []                  # extra raw-reply taps (e.g. CAT bridge)
+        # CAT arbiter: every query is tagged with who asked (the panel, or a
+        # bridge client), so each reply is routed back only to that asker. The
+        # panel always sees every reply (for its display + meters); bridge
+        # clients see only the replies to their own queries -> clean lines.
+        self._pending = []                       # list of (key, origin, monotonic_ts)
+        self._send_lock = threading.Lock()
+        self.on_client_reply = None              # callable(origin, reply_str)
 
-    def add_cat_listener(self, cb):
-        if cb not in self.cat_listeners:
-            self.cat_listeners.append(cb)
-
-    def remove_cat_listener(self, cb):
-        if cb in self.cat_listeners:
-            self.cat_listeners.remove(cb)
+    def _query_key(self, cmd):
+        # Returns the match key (the mnemonic) if this command is a query that
+        # expects a reply, else None. The key prefixes the radio's reply, so e.g.
+        # 'K2;' -> 'K2' matches reply 'K22;', and 'FA;' -> 'FA' matches
+        # 'FA00014025000;'.
+        c = cmd[:-1] if cmd.endswith(';') else cmd
+        if c in self.NO_REPLY:
+            return None
+        return c if self.QUERY_KEY_RE.match(c) else None
 
     def connect_radio(self, host, pw, ports):
         if self.link is not None:
@@ -207,20 +225,29 @@ class K3Radio(QObject):
         self.sig_state.emit(state, info)
 
     def _on_cat(self, reply):
-        # fan every raw reply out to external taps (the CAT bridge) first, so
-        # WSJT-X / FreeDV / loggers see exactly what the radio sent
         full = reply if reply.endswith(';') else reply + ';'
-        for cb in self.cat_listeners:
-            try:
-                cb(full)
-            except Exception:
-                pass
-        r = reply[:-1] if reply.endswith(';') else reply
+        r = full[:-1]
         if not r:
             return
         base = cmd_base(r)
+        # match this reply to the oldest pending query whose mnemonic prefixes
+        # it; that query's origin decides which bridge client (if any) gets it
+        origin = 'panel'
+        with self._send_lock:
+            for i, (key, o, ts) in enumerate(self._pending):
+                if r.startswith(key):
+                    origin = o
+                    del self._pending[i]
+                    break
+        # the panel always sees it (keeps the display + meters current)
         self.params[base] = r[len(base):]
         self.sig_param.emit(base, r[len(base):])
+        # a bridge client's own reply is also handed back to just that client
+        if origin != 'panel' and self.on_client_reply:
+            try:
+                self.on_client_reply(origin, full)
+            except Exception:
+                pass
 
     def _request_initial(self):
         def poll():
@@ -241,9 +268,24 @@ class K3Radio(QObject):
                 threading.Event().wait(1.5)
         threading.Thread(target=poll, daemon=True).start()
 
-    def send(self, cmd):
-        if self.link and (self.connected or cmd.startswith('AI')):
-            self.link.send_cat(cmd if cmd.endswith(';') else cmd + ';')
+    def send(self, cmd, origin='panel'):
+        if not (self.link and (self.connected or cmd.startswith('AI'))):
+            return
+        c = cmd if cmd.endswith(';') else cmd + ';'
+        now = time.monotonic()
+        with self._send_lock:
+            key = self._query_key(c)
+            if key:
+                self._pending.append((key, origin, now))
+            # Drop entries older than 3 s: a reply always comes back well within
+            # that even over the remote link, so anything older is a lost reply.
+            # Pruning stops stale entries from mis-routing a later matching reply,
+            # which is what slowly corrupts CAT routing over a long session.
+            if self._pending and (now - self._pending[0][2]) > 3.0:
+                self._pending = [e for e in self._pending if now - e[2] <= 3.0]
+            if len(self._pending) > 200:
+                self._pending = self._pending[-200:]
+            self.link.send_cat(c)
 
     def param(self, base):
         return self.params.get(base, '')
@@ -274,7 +316,7 @@ class K3Radio(QObject):
 class K3Panel(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle('K3 Remote (RemoteRig)')
+        self.setWindowTitle(f'K3 Remote (RemoteRig) v{__version__}')
         self.settings = QSettings('K3Panel', 'K3Panel')
         self.radio = K3Radio()
         self.audio = None
@@ -284,6 +326,8 @@ class K3Panel(QWidget):
         self._meter_tick = 0
         self._tq_tx = False                        # radio-reported transmit state (TQ)
         self._was_tx = False
+        self._pwr_bars = 0                          # last forward-power bargraph reading
+        self._tx_start = 0.0                        # monotonic time TX began (SWR settle)
         self._rit_off = 0                          # RIT/XIT offset in Hz
         self._connect_btns = []
         self._vox_keyed = False                    # True while VOX is holding the radio keyed
@@ -623,14 +667,20 @@ class K3Panel(QWidget):
         self.in_combo = QComboBox(); self.in_combo.addItem('System default', None)
         for idx, name in ins:
             self.in_combo.addItem(f'{idx}: {name}', idx)
+        # changing a device reopens audio immediately (no need to click Apply)
+        self.out_combo.activated.connect(lambda _i: self._apply_audio())
+        self.in_combo.activated.connect(lambda _i: self._apply_audio())
         apply_btn = QPushButton('Apply'); apply_btn.setToolTip('Reopen audio with the selected devices/latency.')
         apply_btn.clicked.connect(self._apply_audio)
         dg.addWidget(QLabel('Output (speaker)'), 0, 0); dg.addWidget(self.out_combo, 0, 1)
         dg.addWidget(QLabel('Input (mic)'), 1, 0); dg.addWidget(self.in_combo, 1, 1)
         dg.addWidget(apply_btn, 2, 1)
+        self.dev_lbl = QLabel('In use → (connect to start audio)')
+        self.dev_lbl.setStyleSheet('color: gray;'); self.dev_lbl.setWordWrap(True)
+        dg.addWidget(self.dev_lbl, 3, 0, 1, 2)
         if not ins and not outs:
             miss = QLabel('sounddevice not available — install it for audio device control.')
-            miss.setStyleSheet('color: gray;'); dg.addWidget(miss, 3, 0, 1, 2)
+            miss.setStyleSheet('color: gray;'); dg.addWidget(miss, 4, 0, 1, 2)
         lay.addWidget(dev)
 
         vol = QGroupBox('Local playback (independent of the radio AF gain)')
@@ -712,7 +762,9 @@ class K3Panel(QWidget):
             'devices — set Output to the cable WSJT-X listens on (RX), and Input '
             'to the cable WSJT-X transmits on (TX). You need two loopback devices '
             '(e.g. two BlackHole / Loopback cables). The radio keys automatically '
-            'when the program sends CAT TX.')
+            'when the program sends CAT TX.\n\n'
+            'The panel keeps its meters live while the bridge runs — the CAT '
+            'arbiter gives each program only the replies to its own commands.')
         howto.setWordWrap(True); howto.setStyleSheet('color: gray;')
         lay.addWidget(howto)
         lay.addStretch(1)
@@ -730,13 +782,13 @@ class K3Panel(QWidget):
                                     log=lambda m: self.status.setText(str(m)))
             port = self.tcp_port.value() if self.tcp_btn.isChecked() else None
             paths = self.bridge.start(n_ptys=self.npty_spin.value(), tcp_port=port)
-            self.radio.add_cat_listener(self.bridge.on_reply)
+            self.radio.on_client_reply = self.bridge.deliver     # route per-client
             self.bridge_paths.setText('\n'.join(paths) if paths else '(no ports created)')
             self.bridge_btn.setText('Stop bridge')
             self.status.setText('CAT bridge running.')
         else:
             if self.bridge:
-                self.radio.remove_cat_listener(self.bridge.on_reply)
+                self.radio.on_client_reply = None
                 self.bridge.stop(); self.bridge = None
             self.bridge_paths.setText('(bridge stopped)')
             self.bridge_btn.setText('Start bridge')
@@ -769,6 +821,10 @@ class K3Panel(QWidget):
         row.addWidget(self.connect_btn2); row.addWidget(self.off_btn); row.addStretch(1)
         lay.addLayout(row)
         lay.addStretch(1)
+        ver = QLabel(f'k3panel v{__version__}')
+        ver.setStyleSheet('color: gray;')
+        ver.setAlignment(Qt.AlignmentFlag.AlignRight)
+        lay.addWidget(ver)
         return w
 
     # ---------- settings persistence ----------
@@ -984,6 +1040,7 @@ class K3Panel(QWidget):
         self.mute_btn.setText('Muted' if on else 'Mute')
         if self.audio:
             self.audio.muted = on
+        self._show_audio_devices()
 
     def _on_jitter(self, ms):
         if self.audio:
@@ -1096,6 +1153,18 @@ class K3Panel(QWidget):
         except Exception as e:
             self.status.setText(f'Audio disabled: {e}')
             self.audio = None
+        self._show_audio_devices()
+
+    def _show_audio_devices(self):
+        if self.audio is not None:
+            out = getattr(self.audio, 'out_name', '?')
+            inp = getattr(self.audio, 'in_name', '?')
+            muted = ' (MUTED)' if self.audio.muted else ''
+            self.dev_lbl.setText(f'In use → out: {out} | in: {inp}{muted}')
+        elif not self.radio.connected:
+            self.dev_lbl.setText('In use → (connect to start audio)')
+        else:
+            self.dev_lbl.setText('In use → (audio not running)')
 
     def _apply_audio(self):
         if self.radio.connected:
@@ -1103,6 +1172,8 @@ class K3Panel(QWidget):
                 self.audio.close(); self.audio = None
             self._make_audio()
             self.status.setText('Audio reopened.')
+        else:
+            self._show_audio_devices()
 
     # ---------- actions ----------
     def toggle_connect(self):
@@ -1111,6 +1182,7 @@ class K3Panel(QWidget):
                 self.audio.close(); self.audio = None
             self.radio.close()
             self._set_connect_text('Connect'); self._set_led('grey')
+            self._show_audio_devices()
             self.status.setText('Disconnected.'); return
         host = self.ip_edit.text().strip()
         pw = self.pw_edit.text()
@@ -1201,13 +1273,24 @@ class K3Panel(QWidget):
             self.s_meter.setValue(min(21, int(val))); self.s_meter.setFormat(f'S {int(val)}')
         elif base == 'BG' and val[:2].isdigit() and self._was_tx:
             bars = int(val[:2])
-            if self._reply_tm == '1':              # ALC
-                self.alc_meter.setValue(min(7, bars)); self.alc_meter.setFormat(f'ALC {bars}')
-            else:                                  # power
-                self.pwr_meter.setValue(min(12, bars)); self.pwr_meter.setFormat(f'PWR {bars}')
+            if self._reply_tm == '1':              # ALC bargraph (K3: 0-7)
+                self.alc_meter.setValue(min(7, bars)); self.alc_meter.setFormat(f'ALC {bars}/7')
+            else:                                  # forward-power bargraph (K3: 0-12, not watts)
+                self._pwr_bars = bars
+                self.pwr_meter.setValue(min(12, bars)); self.pwr_meter.setFormat(f'PWR {bars}/12')
         elif base == 'SW' and val.isdigit() and self._was_tx:
-            swr = int(val) / 10.0                  # SWnnn = SWR in tenths
-            self.swr_meter.setValue(max(0, min(40, int(val) - 10)))
+            # SWR only means something with steady forward power. At key-up and
+            # key-down the K3 reports a bogus near-max SWR (forward power ~0), so
+            # reject it three ways:
+            raw = int(val)
+            if self._pwr_bars <= 0:                           # no real power yet
+                return
+            if raw >= 150:                                    # 15:1+ at the edges = artifact
+                return
+            if time.monotonic() - self._tx_start < 1.2:       # let power settle after key-up
+                return
+            swr = raw / 10.0                                   # SWnnn = SWR in tenths
+            self.swr_meter.setValue(max(0, min(40, raw - 10)))
             self.swr_meter.setFormat(f'SWR {swr:.1f}')
 
     def _set_combo(self, box, data):
@@ -1226,11 +1309,14 @@ class K3Panel(QWidget):
     def _poll_meter(self):
         if not self.radio.connected:
             return
+        # The CAT arbiter routes our poll replies back to us only, so a bridge
+        # client never sees them — meters keep working while the bridge runs.
         self.radio.send('TQ;')                       # track real TX/RX (covers CW, VOX)
         tx = self.radio.ptt or getattr(self.radio.link, 'tx_tune', False) or self._tq_tx
         if not tx:
             if self._was_tx:                         # just dropped to RX: clear TX meters
                 self._was_tx = False
+                self._pwr_bars = 0
                 for m, f in ((self.pwr_meter, 'PWR —'), (self.alc_meter, 'ALC —'),
                              (self.swr_meter, 'SWR —')):
                     m.setValue(0); m.setFormat(f)
@@ -1238,6 +1324,8 @@ class K3Panel(QWidget):
             return
         if not self._was_tx:                         # entering TX: start on power
             self._was_tx = True
+            self._pwr_bars = 0                        # don't trust SWR until power is up
+            self._tx_start = time.monotonic()        # settle window for SWR
             self._meter_tick = 3
             self.radio.send('TM0;')
         # 4-phase cycle (timer 250 ms -> ~1 s per cycle), each TM gets a full
