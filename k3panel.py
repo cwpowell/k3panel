@@ -50,7 +50,7 @@ from PyQt6.QtWidgets import (                                      # noqa: E402
 
 # Single source of truth for the app version. The window title shows it, the
 # Server tab shows it, and the build scripts read it from here (see build/).
-__version__ = '0.2.1'
+__version__ = '0.2.0'
 
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
@@ -327,7 +327,6 @@ class K3Panel(QWidget):
         self._tq_tx = False                        # radio-reported transmit state (TQ)
         self._was_tx = False
         self._pwr_bars = 0                          # last forward-power bargraph reading
-        self._tx_start = 0.0                        # monotonic time TX began (SWR settle)
         self._rit_off = 0                          # RIT/XIT offset in Hz
         self._connect_btns = []
         self._vox_keyed = False                    # True while VOX is holding the radio keyed
@@ -1279,18 +1278,13 @@ class K3Panel(QWidget):
                 self._pwr_bars = bars
                 self.pwr_meter.setValue(min(12, bars)); self.pwr_meter.setFormat(f'PWR {bars}/12')
         elif base == 'SW' and val.isdigit() and self._was_tx:
-            # SWR only means something with steady forward power. At key-up and
-            # key-down the K3 reports a bogus near-max SWR (forward power ~0), so
-            # reject it three ways:
-            raw = int(val)
-            if self._pwr_bars <= 0:                           # no real power yet
+            # SWR only means something with real forward power. At key-up/key-down
+            # the K3 momentarily reports a bogus high SWR (forward power ~0), so
+            # ignore SW until the power bargraph actually shows output.
+            if self._pwr_bars <= 0:
                 return
-            if raw >= 150:                                    # 15:1+ at the edges = artifact
-                return
-            if time.monotonic() - self._tx_start < 1.2:       # let power settle after key-up
-                return
-            swr = raw / 10.0                                   # SWnnn = SWR in tenths
-            self.swr_meter.setValue(max(0, min(40, raw - 10)))
+            swr = int(val) / 10.0                  # SWnnn = SWR in tenths
+            self.swr_meter.setValue(max(0, min(40, int(val) - 10)))
             self.swr_meter.setFormat(f'SWR {swr:.1f}')
 
     def _set_combo(self, box, data):
@@ -1325,7 +1319,6 @@ class K3Panel(QWidget):
         if not self._was_tx:                         # entering TX: start on power
             self._was_tx = True
             self._pwr_bars = 0                        # don't trust SWR until power is up
-            self._tx_start = time.monotonic()        # settle window for SWR
             self._meter_tick = 3
             self.radio.send('TM0;')
         # 4-phase cycle (timer 250 ms -> ~1 s per cycle), each TM gets a full
