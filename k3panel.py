@@ -50,7 +50,7 @@ from PyQt6.QtWidgets import (                                      # noqa: E402
 
 # Single source of truth for the app version. The window title shows it, the
 # Server tab shows it, and the build scripts read it from here (see build/).
-__version__ = '0.2.1'
+__version__ = '0.2.3'
 
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
@@ -321,9 +321,13 @@ class K3Panel(QWidget):
         self.radio = K3Radio()
         self.audio = None
         self.bridge = None                         # CAT bridge (WSJT-X/FreeDV/loggers)
-        self._active_tm = '0'                      # TM mode currently in effect on the radio
-        self._reply_tm = '0'                       # route the next BG reply by this
-        self._meter_tick = 0
+        # TX metering state machine. We DWELL on one meter (TM0=power, TM1=ALC)
+        # for several ticks and ignore BG for a few ticks after each TM switch,
+        # so a slow BG reply from a long-haul remote link can't be routed to the
+        # wrong meter (which otherwise swaps power <-> ALC).
+        self._m_state = 'PWR'                      # 'PWR' (TM0) or 'ALC' (TM1)
+        self._m_settle = 0                         # ticks to ignore BG after a TM switch
+        self._m_dwell = 0                          # ticks left in the current meter state
         self._tq_tx = False                        # radio-reported transmit state (TQ)
         self._was_tx = False
         self._pwr_bars = 0                          # last forward-power bargraph reading
@@ -1272,12 +1276,25 @@ class K3Panel(QWidget):
         elif base == 'SM' and val.isdigit():
             self.s_meter.setValue(min(21, int(val))); self.s_meter.setFormat(f'S {int(val)}')
         elif base == 'BG' and val[:2].isdigit() and self._was_tx:
+            if self._m_settle > 0:                 # just switched TM; reply is ambiguous
+                return
             bars = int(val[:2])
-            if self._reply_tm == '1':              # ALC bargraph (K3: 0-7)
+            if self._m_state == 'ALC':             # ALC bargraph (K3: 0-7)
                 self.alc_meter.setValue(min(7, bars)); self.alc_meter.setFormat(f'ALC {bars}/7')
-            else:                                  # forward-power bargraph (K3: 0-12, not watts)
+            else:                                  # forward power -> estimated watts
                 self._pwr_bars = bars
-                self.pwr_meter.setValue(min(12, bars)); self.pwr_meter.setFormat(f'PWR {bars}/12')
+                # The K3 reports only a 0-12 bargraph, too coarse to tell 5 W from
+                # 50 W. Scale it against the set power (PC): QRP (<=10 W) full-scale
+                # 12 W, otherwise 120 W. watts ~= bars/12 * full-scale. This tracks
+                # the set power when the radio actually reaches it (carrier/CW); in
+                # DATA it follows drive, same as the real output.
+                pc = self.pwr.value() if self.pwr.value() > 0 else 10
+                fs = 12 if pc <= 10 else 120
+                watts = int(round(bars / 12.0 * fs))
+                if self.pwr_meter.maximum() != fs:
+                    self.pwr_meter.setRange(0, fs)
+                self.pwr_meter.setValue(min(fs, watts))
+                self.pwr_meter.setFormat(f'PWR ~{watts} W')
         elif base == 'SW' and val.isdigit() and self._was_tx:
             # SWR only means something with steady forward power. At key-up and
             # key-down the K3 reports a bogus near-max SWR (forward power ~0), so
@@ -1326,21 +1343,23 @@ class K3Panel(QWidget):
             self._was_tx = True
             self._pwr_bars = 0                        # don't trust SWR until power is up
             self._tx_start = time.monotonic()        # settle window for SWR
-            self._meter_tick = 3
-            self.radio.send('TM0;')
-        # 4-phase cycle (timer 250 ms -> ~1 s per cycle), each TM gets a full
-        # phase to settle before BG reads it:
-        #   0 read BG=power  1 set TM1  2 read BG=ALC + read SWR  3 set TM0
-        self._meter_tick = (self._meter_tick + 1) % 4
-        p = self._meter_tick
-        if p == 0:
-            self._reply_tm = '0'; self.radio.send('BG;')
-        elif p == 1:
-            self.radio.send('TM1;')
-        elif p == 2:
-            self._reply_tm = '1'; self.radio.send('BG;'); self.radio.send('SW;')
-        else:
-            self.radio.send('TM0;')
+            self.radio.send('TM0;')                   # start on the power meter
+            self._m_state = 'PWR'; self._m_settle = 3; self._m_dwell = 12
+            return                                    # let TM0 settle before reading
+        # Dwell on one meter for several ticks; ignore BG for `settle` ticks after
+        # a TM switch so a slow remote reply can't be routed to the wrong meter.
+        if self._m_settle > 0:
+            self._m_settle -= 1
+        self._m_dwell -= 1
+        if self._m_settle == 0:                       # TM has settled: read it
+            self.radio.send('BG;')
+            if self._m_state == 'PWR':
+                self.radio.send('SW;')                # SWR is under TM0 (SWR/RF)
+        if self._m_dwell <= 0:                        # swap meters
+            if self._m_state == 'PWR':
+                self.radio.send('TM1;'); self._m_state = 'ALC'; self._m_settle = 3; self._m_dwell = 6
+            else:
+                self.radio.send('TM0;'); self._m_state = 'PWR'; self._m_settle = 3; self._m_dwell = 12
 
     def closeEvent(self, ev):
         self._save_settings()
