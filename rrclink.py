@@ -320,17 +320,21 @@ class RrcLink:
     def send_cw_text(self, text, wpm=None):
         """Send text as CW through the K3's built-in keyer (KY command). The K3
         buffers ~24 characters; longer text is sent in chunks paced to the speed.
-        Ensures CW mode first. Characters are limited to what the keyer supports."""
+        Ensures CW mode first. The pacing runs in a background thread so the GUI
+        is never blocked (a long message would otherwise freeze the caller)."""
         if wpm:
             self.set_cw_speed(wpm)
         self.set_mode('CW')
         text = text.upper()
-        wpm = wpm or 20
-        for i in range(0, len(text), 20):
-            chunk = text[i:i + 20]
-            self.send_cat('KY ' + chunk + ';')     # first char after KY is a required space
-            if i + 20 < len(text):                  # pace to roughly the sending time
-                time.sleep(len(chunk) * 6.0 * 1.2 / wpm)
+        speed = wpm or 20
+
+        def worker():
+            for i in range(0, len(text), 20):
+                chunk = text[i:i + 20]
+                self.send_cat('KY ' + chunk + ';')  # first char after KY is a required space
+                if i + 20 < len(text):              # pace to roughly the sending time
+                    time.sleep(len(chunk) * 6.0 * 1.2 / speed)
+        threading.Thread(target=worker, daemon=True).start()
 
     def set_ssb(self, hz=None):
         """Move to SSB: set VFO A (if hz given) and choose the usual sideband

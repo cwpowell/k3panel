@@ -5,6 +5,43 @@ MAJOR.MINOR.PATCH. The running version is shown in the window title and on the
 Server tab, and is the single source in `k3panel.py` (`__version__`) that the
 build scripts read.
 
+## [0.4.0] - 2026-12-07
+
+Fixed
+- CW macro buttons froze (gray, no release) and sent nothing: send_cw_text paced
+  long messages with time.sleep on the GUI thread. The pacing now runs in a
+  background thread, so the UI never blocks.
+
+Added / Changed
+- CW window reorganized into tabs. **CW tab:** macro grid, Call/RST/Nr, type-ahead,
+  keyer-speed pull-down (persists; default 26 WPM), APF (AP) toggle, Stop.
+  **Settings tab:** sidetone level (ML), QSK full/semi toggle (SWH10), macro grid
+  size (rows x columns), and a placeholder for keying-device selection.
+- Prosign tags in macros: <KN> <AR> <BT> <AS> <SK> <VE> -> the K3 KY characters
+  ( + = % * ! (so the keyer sends the prosign).
+- Variable macro grid: choose rows and columns (1-8 each); macros are preserved.
+- Keyer speed persists and is restored to the radio on connect (default 26 WPM).
+- Main window CW section is now just an "Open CW window…" button (WPM slider and
+  text entry moved into the CW window).
+- Stop sends "KY @;" (the K3/K4 end-of-message character).
+
+Notes
+- CW pitch is read-only on the K3 (no CAT set command exists); it is set by the
+  K3/0 knob via the panel channel, which this software replaces — remote pitch
+  would require panel-protocol emulation.
+- QSK delay has no K3 CAT command; set it at the radio.
+- Keying-device (MIDI/Vail/serial) input is planned for a later version.
+
+## [0.3.0] - 2026-12-07
+
+Added
+- CW macros pop-out window (CW tab → "Macros…"), modeled on K4-Companion's CW
+  window: a grid of 12 editable macro buttons, Call/RST/Nr fields, type-ahead
+  entry, per-window WPM (KS), and a Stop button. Macro text supports the tags
+  <MYCALL> <CALL> <RST> <CNTR> <INCR> <DECR> <CLRLOG>, expanded at send time.
+  Macros, station call and serial number persist; sending uses the K3 keyer (KY).
+  Right-click a button (or tick Edit) to change its label/text.
+
 ## [0.2.3] - 2026-12-07
 
 Changed

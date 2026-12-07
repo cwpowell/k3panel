@@ -32,6 +32,7 @@ import os
 import re
 import sys
 import time
+import json
 import threading
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -46,11 +47,11 @@ from PyQt6.QtGui import QFont                                      # noqa: E402
 from PyQt6.QtWidgets import (                                      # noqa: E402
     QApplication, QWidget, QLabel, QLineEdit, QPushButton, QSlider, QProgressBar,
     QGridLayout, QHBoxLayout, QVBoxLayout, QGroupBox, QComboBox, QTabWidget,
-    QSpinBox, QMenu, QCheckBox)
+    QSpinBox, QMenu, QCheckBox, QDialog, QDialogButtonBox)
 
 # Single source of truth for the app version. The window title shows it, the
 # Server tab shows it, and the build scripts read it from here (see build/).
-__version__ = '0.2.3'
+__version__ = '0.4.0'
 
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
@@ -167,9 +168,11 @@ class K3Radio(QObject):
 
     # Note: AG (AF gain) is intentionally NOT queried on connect — the panel
     # restores the operator's last AF level instead (see on_state/_restore).
+    # AG and KS are NOT queried on connect — the panel restores the operator's
+    # last AF level and keyer speed instead (see on_state).
     INITIAL = ('FA;', 'FB;', 'MD;', 'MD$;', 'BW;', 'BW$;', 'RT;', 'XT;', 'RO;', 'FT;',
-               'RG;', 'PC;', 'KS;', 'MG;', 'TM;', 'BN;', 'PS;', 'TQ;',
-               'GT;', 'IS;', 'CW;', 'ML;', 'CP;', 'ES;', 'IF;')
+               'RG;', 'PC;', 'MG;', 'TM;', 'BN;', 'PS;', 'TQ;',
+               'GT;', 'IS;', 'CW;', 'ML;', 'CP;', 'ES;', 'AP;', 'IF;')
 
     # Pure-mnemonic commands (no data) that still DON'T get a reply from the K3.
     NO_REPLY = {'TX', 'RX', 'UP', 'DN', 'RC', 'RU', 'RD'}
@@ -321,6 +324,11 @@ class K3Panel(QWidget):
         self.radio = K3Radio()
         self.audio = None
         self.bridge = None                         # CAT bridge (WSJT-X/FreeDV/loggers)
+        self.cw_macros = None                      # CW macros pop-out window
+        try:
+            self._cw_wpm = int(self.settings.value('cw_wpm', 26))   # keyer speed, persisted
+        except (ValueError, TypeError):
+            self._cw_wpm = 26
         # TX metering state machine. We DWELL on one meter (TM0=power, TM1=ALC)
         # for several ticks and ignore BG for a few ticks after each TM switch,
         # so a slow BG reply from a long-haul remote link can't be routed to the
@@ -539,16 +547,18 @@ class K3Panel(QWidget):
     def _cw_group(self):
         g = QGroupBox('CW')
         grid = QGridLayout(g)
-        grid.addWidget(QLabel('WPM'), 0, 0)
-        self.wpm = QSlider(Qt.Orientation.Horizontal); self.wpm.setRange(8, 50); self.wpm.setValue(20)
-        self.wpm.sliderReleased.connect(lambda: self.radio.send(f'KS{self.wpm.value():03d};'))
-        self.wpm_lbl = QLabel('20')
-        self.wpm.valueChanged.connect(lambda v: self.wpm_lbl.setText(str(v)))
-        self.cw_entry = QLineEdit(); self.cw_entry.setPlaceholderText('CW text → Enter')
-        self.cw_entry.returnPressed.connect(self._send_cw)
-        grid.addWidget(self.wpm, 0, 1, 1, 3); grid.addWidget(self.wpm_lbl, 0, 4)
-        grid.addWidget(self.cw_entry, 1, 0, 1, 5)
+        self.macros_btn = QPushButton('Open CW window…')
+        self.macros_btn.setToolTip('CW macros, keyer speed, sidetone, QSK and APF.')
+        self.macros_btn.clicked.connect(self._open_cw_macros)
+        grid.addWidget(self.macros_btn, 0, 0)
         return g
+
+    def _open_cw_macros(self):
+        if self.cw_macros is None:
+            self.cw_macros = CWMacros(self)
+        self.cw_macros.show()
+        self.cw_macros.raise_()
+        self.cw_macros.activateWindow()
 
     # ---------- Receive tab ----------
     def _receive_tab(self):
@@ -881,6 +891,7 @@ class K3Panel(QWidget):
         s.setValue('port', self.port_edit.text())
         s.setValue('pw', self.pw_edit.text())
         s.setValue('atu_inline', self._atu_inline)
+        s.setValue('cw_wpm', self._cw_wpm)
         s.setValue('vox_cw', self.vox_cw.isChecked())
         s.setValue('vox_ssb', self.vox_ssb.isChecked())
         s.setValue('vox_data', self.vox_data.isChecked())
@@ -1209,6 +1220,7 @@ class K3Panel(QWidget):
             if self.radio.link:
                 self.radio.link.mic_gain = self.swmic.value() / 100.0
             self.radio.send(f'AG{self.af.value():03d};')   # restore last AF level
+            self.radio.send(f'KS{self._cw_wpm:03d};')      # restore last keyer speed
         elif state in ('closed', 'error'):
             self._set_connect_text('Connect'); self._set_led('grey')
             self.status.setText(f'{state}: {info}' if info else state.title())
@@ -1251,7 +1263,9 @@ class K3Panel(QWidget):
         elif base == 'MG' and val.isdigit():
             self.mic.setValue(int(val))
         elif base == 'KS' and val.isdigit():
-            self.wpm.setValue(int(val))
+            self._cw_wpm = int(val)
+            if self.cw_macros is not None:
+                self.cw_macros.set_wpm(int(val))
         elif base == 'GT':
             self._reflect_agc(val.strip()[:3])
         elif base == 'IS':
@@ -1265,6 +1279,11 @@ class K3Panel(QWidget):
         elif base == 'ML' and val.isdigit():
             self.ml.blockSignals(True); self.ml.setValue(int(val)); self.ml.blockSignals(False)
             self.ml_lbl.setText(str(int(val)))
+            if self.cw_macros is not None:
+                self.cw_macros.set_sidetone(int(val))
+        elif base == 'AP':
+            if self.cw_macros is not None:
+                self.cw_macros.set_apf(val == '1')
         elif base == 'CP' and val.isdigit():
             self.cmp.blockSignals(True); self.cmp.setValue(int(val)); self.cmp.blockSignals(False)
             self.cmp_lbl.setText(str(int(val)))
@@ -1318,11 +1337,6 @@ class K3Panel(QWidget):
                 box.blockSignals(True); box.setCurrentIndex(i); box.blockSignals(False)
                 return
 
-    def _send_cw(self):
-        text = self.cw_entry.text().strip()
-        if text:
-            self.radio.send_cw(text, wpm=self.wpm.value()); self.cw_entry.clear()
-
     def _poll_meter(self):
         if not self.radio.connected:
             return
@@ -1367,8 +1381,319 @@ class K3Panel(QWidget):
             self.bridge.stop()
         if self.audio:
             self.audio.close()
+        if self.cw_macros is not None:
+            self.cw_macros.close()
         self.radio.close()
         ev.accept()
+
+
+# ---- CW control pop-out (modeled on K4-Companion's CW window) ----------------
+class CWMacros(QWidget):
+    """Separate CW control window: a CW tab with a variable grid of programmable
+    macro buttons, plus a Settings tab. Macro text expands tags at send time:
+      <MYCALL> <CALL> <RST> <CNTR> <INCR> <DECR> <CLRLOG>
+      prosigns <KN> <AR> <BT> <AS> <SK> <VE>  (K3 KY chars ( + = % * !)
+    Macros, grid size, station call, serial and keyer speed persist in QSettings.
+    Sending uses the K3 keyer (KY)."""
+    TAGS = ('MYCALL', 'CALL', 'RST', 'CNTR', 'INCR', 'DECR', 'CLRLOG',
+            'KN', 'AR', 'BT', 'AS', 'SK', 'VE')
+    PROSIGNS = {'KN': '(', 'AR': '+', 'BT': '=', 'AS': '%', 'SK': '*', 'VE': '!'}
+    WPM_PRESETS = ['15', '18', '20', '22', '24', '26', '28', '30', '32', '35', '40']
+    DEFAULTS = [
+        ('CQ',   'CQ CQ CQ DE <MYCALL> <MYCALL> K'),
+        ('QRZ',  'QRZ DE <MYCALL>'),
+        ('Call', '<CALL> DE <MYCALL>'),
+        ('Rpt',  '<CALL> UR <RST> <RST> BK'),
+        ('Exch', '<CALL> <RST> <CNTR>'),
+        ('TU',   'TU <MYCALL> <INCR>'),
+        ('73',   '73 DE <MYCALL> <SK>'),
+        ('AGN',  'AGN?'),
+        ('Name', 'NAME HR IS '),
+        ('QTH',  'QTH IS '),
+        ('', ''), ('', ''),
+    ]
+
+    def __init__(self, panel):
+        super().__init__()
+        self.panel = panel
+        self.s = panel.settings
+        self.setWindowTitle('CW')
+        self.serial = self._int('cw_serial', 1)
+        self.rows = max(1, min(8, self._int('cw_rows', 3)))
+        self.cols = max(1, min(8, self._int('cw_cols', 4)))
+        self.macros = self._load_macros()
+        self.buttons = []
+        self._build()
+
+    def _int(self, key, default):
+        try:
+            return int(self.s.value(key, default))
+        except (ValueError, TypeError):
+            return default
+
+    def _load_macros(self):
+        raw = self.s.value('cw_macros', '')
+        data = None
+        if raw:
+            try:
+                data = [[str(l), str(v)] for l, v in json.loads(raw)]
+            except Exception:
+                data = None
+        if data is None:
+            data = [list(x) for x in self.DEFAULTS]
+        return self._fit(data, self.rows * self.cols)
+
+    @staticmethod
+    def _fit(data, n):
+        data = [list(x) for x in data[:n]]
+        while len(data) < n:
+            data.append(['', ''])
+        return data
+
+    def _save_macros(self):
+        self.s.setValue('cw_macros', json.dumps(self.macros)); self.s.sync()
+
+    # ---------- build ----------
+    def _build(self):
+        outer = QVBoxLayout(self)
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._main_tab(), 'CW')
+        self.tabs.addTab(self._settings_tab(), 'Settings')
+        outer.addWidget(self.tabs)
+
+    def _main_tab(self):
+        w = QWidget(); lay = QVBoxLayout(w)
+        top = QHBoxLayout()
+        top.addWidget(QLabel('My Call'))
+        self.mycall_edit = QLineEdit(self.s.value('cw_mycall', '') or '')
+        self.mycall_edit.setFixedWidth(84)
+        self.mycall_edit.editingFinished.connect(
+            lambda: self.s.setValue('cw_mycall', self.mycall_edit.text().strip().upper()))
+        top.addWidget(self.mycall_edit)
+        top.addWidget(QLabel('WPM'))
+        self.wpm = QComboBox(); self.wpm.setEditable(True); self.wpm.addItems(self.WPM_PRESETS)
+        self.wpm.setFixedWidth(64)
+        self.wpm.setCurrentText(str(self.panel._cw_wpm))
+        self.wpm.activated.connect(lambda _=0: self._set_wpm_send())
+        self.wpm.lineEdit().editingFinished.connect(self._set_wpm_send)
+        top.addWidget(self.wpm)
+        self.apf_btn = QPushButton('APF'); self.apf_btn.setCheckable(True)
+        self.apf_btn.setToolTip('Audio Peaking Filter (CW only; needs CONFIG:DUAL PB = APF).')
+        self.apf_btn.clicked.connect(lambda on: self.panel.radio.send(f'AP{1 if on else 0};'))
+        top.addWidget(self.apf_btn)
+        top.addStretch(1)
+        self.edit_chk = QCheckBox('Edit')
+        self.edit_chk.setToolTip('When checked, clicking a button edits it instead of sending.')
+        top.addWidget(self.edit_chk)
+        stop = QPushButton('Stop'); stop.clicked.connect(self._stop)
+        stop.setStyleSheet('background-color: #e53935; color: white;')
+        top.addWidget(stop)
+        lay.addLayout(top)
+
+        qso = QHBoxLayout()
+        qso.addWidget(QLabel('Call'))
+        self.call_entry = QLineEdit(); self.call_entry.setFixedWidth(110); qso.addWidget(self.call_entry)
+        qso.addWidget(QLabel('RST'))
+        self.rst_entry = QLineEdit('599'); self.rst_entry.setFixedWidth(50); qso.addWidget(self.rst_entry)
+        qso.addWidget(QLabel('Nr'))
+        self.nr_entry = QLineEdit(str(self.serial)); self.nr_entry.setFixedWidth(64); qso.addWidget(self.nr_entry)
+        self.nr_entry.editingFinished.connect(self._on_nr_edited)
+        qso.addStretch(1)
+        lay.addLayout(qso)
+
+        self.grid_host = QWidget(); self.grid_lay = QGridLayout(self.grid_host)
+        lay.addWidget(self.grid_host)
+        self._rebuild_grid()
+
+        self.entry = QLineEdit(); self.entry.setPlaceholderText('Type CW → Enter')
+        self.entry.returnPressed.connect(self._send_typed)
+        lay.addWidget(self.entry)
+        self.sent_lbl = QLabel(''); self.sent_lbl.setStyleSheet('color: gray;')
+        self.sent_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        lay.addWidget(self.sent_lbl)
+        note = QLabel('Tags: <MYCALL> <CALL> <RST> <CNTR> <INCR> <DECR> <CLRLOG> · '
+                      'prosigns <KN> <AR> <BT> <AS> <SK> <VE>. Right-click a button to edit.')
+        note.setStyleSheet('color: gray;'); note.setWordWrap(True); lay.addWidget(note)
+        lay.addStretch(1)
+        return w
+
+    def _rebuild_grid(self):
+        for b in self.buttons:
+            b.setParent(None)
+        self.buttons = []
+        n = self.rows * self.cols
+        self.macros = self._fit(self.macros, n)
+        for i in range(n):
+            b = QPushButton(); b.setMinimumHeight(36)
+            b.clicked.connect(lambda _=False, i=i: self._on_button(i))
+            b.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            b.customContextMenuRequested.connect(lambda _pos, i=i: self._edit_macro(i))
+            self.buttons.append(b)
+            self.grid_lay.addWidget(b, i // self.cols, i % self.cols)
+        self._refresh_buttons()
+
+    def _settings_tab(self):
+        w = QWidget(); lay = QVBoxLayout(w)
+
+        st = QGroupBox('Sidetone / monitor level')
+        sg = QGridLayout(st)
+        self.ml = QSlider(Qt.Orientation.Horizontal); self.ml.setRange(0, 60)
+        self.ml_lbl = QLabel('—')
+        self.ml.valueChanged.connect(lambda v: self.ml_lbl.setText(str(v)))
+        self.ml.sliderReleased.connect(lambda: self.panel.radio.send(f'ML{self.ml.value():03d};'))
+        sg.addWidget(QLabel('Level (ML)'), 0, 0); sg.addWidget(self.ml, 0, 1); sg.addWidget(self.ml_lbl, 0, 2)
+        lay.addWidget(st)
+
+        qg = QGroupBox('Break-in (QSK)')
+        qgl = QGridLayout(qg)
+        self.qsk_btn = QPushButton('Full QSK / Semi (toggle)')
+        self.qsk_btn.setToolTip('Toggles full break-in / semi (SWH10). The K3 has no '
+                                'direct QSK on/off or delay command over CAT.')
+        self.qsk_btn.clicked.connect(lambda: self.panel.radio.send('SWH10;'))
+        qgl.addWidget(self.qsk_btn, 0, 0)
+        qnote = QLabel('QSK delay has no K3 CAT command — set it at the radio (hold the '
+                       'DELAY/VOX control) in CONFIG.')
+        qnote.setStyleSheet('color: gray;'); qnote.setWordWrap(True)
+        qgl.addWidget(qnote, 1, 0)
+        lay.addWidget(qg)
+
+        gg = QGroupBox('Macro grid')
+        ggl = QGridLayout(gg)
+        self.rows_spin = QSpinBox(); self.rows_spin.setRange(1, 8); self.rows_spin.setValue(self.rows)
+        self.cols_spin = QSpinBox(); self.cols_spin.setRange(1, 8); self.cols_spin.setValue(self.cols)
+        self.rows_spin.valueChanged.connect(self._on_grid_size)
+        self.cols_spin.valueChanged.connect(self._on_grid_size)
+        ggl.addWidget(QLabel('Rows'), 0, 0); ggl.addWidget(self.rows_spin, 0, 1)
+        ggl.addWidget(QLabel('Columns'), 0, 2); ggl.addWidget(self.cols_spin, 0, 3)
+        lay.addWidget(gg)
+
+        kg = QGroupBox('Keying device')
+        kgl = QGridLayout(kg)
+        self.keydev = QComboBox(); self.keydev.addItem('None (macros / keyboard)')
+        self.keydev.setEnabled(False)
+        kgl.addWidget(self.keydev, 0, 0)
+        knote = QLabel('MIDI / Vail / serial paddle input is planned for a later version.')
+        knote.setStyleSheet('color: gray;'); knote.setWordWrap(True)
+        kgl.addWidget(knote, 1, 0)
+        lay.addWidget(kg)
+        lay.addStretch(1)
+        return w
+
+    def _on_grid_size(self):
+        self.rows = self.rows_spin.value(); self.cols = self.cols_spin.value()
+        self.s.setValue('cw_rows', self.rows); self.s.setValue('cw_cols', self.cols); self.s.sync()
+        self._save_macros()
+        self._rebuild_grid()
+
+    # ---------- helpers ----------
+    def _refresh_buttons(self):
+        for i, b in enumerate(self.buttons):
+            label, value = self.macros[i]
+            b.setText(label or f'({i + 1})')
+            b.setToolTip(value or '(empty — right-click to set)')
+
+    def mycall(self):
+        return self.mycall_edit.text().strip().upper()
+
+    def set_serial(self, n):
+        self.serial = max(1, min(99999, n))
+        self.s.setValue('cw_serial', self.serial); self.s.sync()
+        self.nr_entry.setText(str(self.serial))
+
+    def _on_nr_edited(self):
+        try:
+            self.set_serial(int(self.nr_entry.text()))
+        except ValueError:
+            self.nr_entry.setText(str(self.serial))
+
+    def _set_wpm_send(self):
+        try:
+            v = max(8, min(99, int(self.wpm.currentText())))
+        except ValueError:
+            return
+        self.panel._cw_wpm = v
+        self.panel.radio.send(f'KS{v:03d};')
+        self.s.setValue('cw_wpm', v); self.s.sync()
+
+    def cur_wpm(self):
+        try:
+            return max(8, min(99, int(self.wpm.currentText())))
+        except ValueError:
+            return self.panel._cw_wpm
+
+    def expand(self, value):
+        def tag(m):
+            name = m.group(1).upper()
+            if name == 'MYCALL':
+                return self.mycall()
+            if name == 'CALL':
+                return self.call_entry.text().strip().upper()
+            if name == 'RST':
+                return self.rst_entry.text().strip() or '599'
+            if name == 'CNTR':
+                return str(self.serial)
+            if name in self.PROSIGNS:
+                return self.PROSIGNS[name]
+            if name in ('INCR', 'DECR'):
+                self.set_serial(self.serial + (1 if name == 'INCR' else -1))
+            elif name == 'CLRLOG':
+                self.call_entry.clear(); self.rst_entry.setText('599')
+            return ''
+        return re.sub(r'<([A-Za-z]+)>', tag, value)
+
+    def _on_button(self, i):
+        if self.edit_chk.isChecked():
+            self._edit_macro(i)
+        else:
+            self._send(self.macros[i][1])
+
+    def _send(self, value):
+        text = self.expand(value).strip()
+        if not text:
+            return
+        if not self.panel.radio.connected:
+            self.sent_lbl.setText('Not connected.')
+            return
+        self.panel.radio.send_cw(text, wpm=self.cur_wpm())
+        self.sent_lbl.setText('TX: ' + text)
+
+    def _send_typed(self):
+        t = self.entry.text().strip()
+        if t:
+            self._send(t); self.entry.clear()
+
+    def _stop(self):
+        if self.panel.radio.connected:
+            self.panel.radio.send('KY @;')        # '@' ends the CW message (K3/K4)
+        self.sent_lbl.setText('Stopped.')
+
+    def _edit_macro(self, i):
+        label, value = self.macros[i]
+        dlg = QDialog(self); dlg.setWindowTitle(f'Edit macro {i + 1}')
+        g = QGridLayout(dlg)
+        g.addWidget(QLabel('Label'), 0, 0)
+        le_label = QLineEdit(label); g.addWidget(le_label, 0, 1)
+        g.addWidget(QLabel('CW text'), 1, 0)
+        le_val = QLineEdit(value); le_val.setMinimumWidth(340); g.addWidget(le_val, 1, 1)
+        hint = QLabel('Tags: ' + ' '.join(f'<{t}>' for t in self.TAGS))
+        hint.setStyleSheet('color: gray;'); hint.setWordWrap(True); g.addWidget(hint, 2, 0, 1, 2)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(dlg.accept); bb.rejected.connect(dlg.reject)
+        g.addWidget(bb, 3, 0, 1, 2)
+        if dlg.exec():
+            self.macros[i] = [le_label.text(), le_val.text()]
+            self._save_macros(); self._refresh_buttons()
+
+    # ---------- sync from the radio ----------
+    def set_wpm(self, v):
+        self.wpm.blockSignals(True); self.wpm.setEditText(str(v)); self.wpm.blockSignals(False)
+
+    def set_sidetone(self, v):
+        self.ml.blockSignals(True); self.ml.setValue(v); self.ml.blockSignals(False)
+        self.ml_lbl.setText(str(v))
+
+    def set_apf(self, on):
+        self.apf_btn.blockSignals(True); self.apf_btn.setChecked(on); self.apf_btn.blockSignals(False)
 
 
 def main():
