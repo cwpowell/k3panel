@@ -43,15 +43,15 @@ except Exception:
     AudioIO = None
 
 from PyQt6.QtCore import Qt, QObject, QTimer, QSettings, pyqtSignal  # noqa: E402
-from PyQt6.QtGui import QFont                                      # noqa: E402
+from PyQt6.QtGui import QFont, QIcon                               # noqa: E402
 from PyQt6.QtWidgets import (                                      # noqa: E402
     QApplication, QWidget, QLabel, QLineEdit, QPushButton, QSlider, QProgressBar,
     QGridLayout, QHBoxLayout, QVBoxLayout, QGroupBox, QComboBox, QTabWidget,
-    QSpinBox, QMenu, QCheckBox, QDialog, QDialogButtonBox)
+    QSpinBox, QMenu, QCheckBox, QDialog, QDialogButtonBox, QScrollArea)
 
 # Single source of truth for the app version. The window title shows it, the
 # Server tab shows it, and the build scripts read it from here (see build/).
-__version__ = '0.4.0'
+__version__ = '0.5.0'
 
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
@@ -172,7 +172,7 @@ class K3Radio(QObject):
     # last AF level and keyer speed instead (see on_state).
     INITIAL = ('FA;', 'FB;', 'MD;', 'MD$;', 'BW;', 'BW$;', 'RT;', 'XT;', 'RO;', 'FT;',
                'RG;', 'PC;', 'MG;', 'TM;', 'BN;', 'PS;', 'TQ;',
-               'GT;', 'IS;', 'CW;', 'ML;', 'CP;', 'ES;', 'AP;', 'IF;')
+               'GT;', 'IS;', 'CW;', 'ML;', 'CP;', 'ES;', 'AP;', 'AN;', 'IF;')
 
     # Pure-mnemonic commands (no data) that still DON'T get a reply from the K3.
     NO_REPLY = {'TX', 'RX', 'UP', 'DN', 'RC', 'RU', 'RD'}
@@ -302,8 +302,41 @@ class K3Radio(QObject):
             self.link.tune()
 
     def send_cw(self, text, wpm=None):
-        if self.link:
-            self.link.send_cw_text(text, wpm=wpm)
+        # Key CW text through the K3 keyer, per the KY command spec:
+        #   SET format 'KY*[text];' where * is one blank (normal) or 'W' (wait).
+        # [text] is 0-24 characters. For text that fits in the 24-char buffer we
+        # send a single 'KY text;' (one blank, no trailing space). For longer
+        # text we split on word boundaries into <=24-char pieces and send each as
+        # 'KYW<piece>;': the 'W' makes the K3 finish sending each piece before it
+        # processes the next, so the buffer never overflows and no characters are
+        # dropped from the start or end. All of this runs on a short daemon thread
+        # so a macro press can never stall the GUI, even on a slow/remote link.
+        if not self.link:
+            return
+        text = (text or '').upper().strip()
+        if not text:
+            return
+
+        def worker():
+            try:
+                if wpm:
+                    self.send(f'KS{max(8, min(99, int(wpm))):03d};')
+                if len(text) <= 24:
+                    self.send(f'KY {text};')
+                    return
+                rest = text
+                while rest:
+                    if len(rest) <= 24:
+                        piece, rest = rest, ''
+                    else:
+                        cut = rest.rfind(' ', 0, 25)
+                        if cut <= 0:
+                            cut = 24
+                        piece, rest = rest[:cut], rest[cut:].lstrip()
+                    self.send(f'KYW{piece};')
+            except Exception:
+                pass
+        threading.Thread(target=worker, daemon=True).start()
 
     def close(self):
         if self.link:
@@ -347,6 +380,10 @@ class K3Panel(QWidget):
         # ATU in-line/bypass is not readable over CAT, so we track it ourselves
         # and remember it between runs.
         self._atu_inline = self.settings.value('atu_inline', 'true') in (True, 'true')
+        try:
+            self._ant = 2 if int(self.settings.value('ant', 1)) == 2 else 1
+        except (ValueError, TypeError):
+            self._ant = 1
 
         self.radio.sig_state.connect(self.on_state)
         self.radio.sig_param.connect(self.on_param)
@@ -517,6 +554,7 @@ class K3Panel(QWidget):
         grid = QGridLayout(g)
         self.send_mode_btn = QPushButton('PTT'); self.send_mode_btn.setCheckable(True)
         self.send_mode_btn.setToolTip('Toggle keying mode: PTT (manual) or VOX.')
+        self.send_mode_btn.setStyleSheet('background-color: gold; font-weight: bold;')
         self.send_mode_btn.toggled.connect(self._on_send_mode)
         self.ptt_btn = QPushButton('PTT'); self.ptt_btn.setCheckable(True)
         self.ptt_btn.clicked.connect(self._on_ptt)
@@ -533,12 +571,21 @@ class K3Panel(QWidget):
         self.atu_btn.clicked.connect(self._on_atu_toggle)
         self.atu_btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.atu_btn.customContextMenuRequested.connect(self._atu_menu)
+        self.ant_btn = QPushButton('ANT ?')
+        self.ant_btn.setToolTip('Switch the K3 antenna (ANT 1 / ANT 2).\n'
+                                'Right-click to correct the shown state without '
+                                'switching the radio.')
+        self.ant_btn.clicked.connect(self._on_ant_toggle)
+        self.ant_btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.ant_btn.customContextMenuRequested.connect(self._ant_menu)
+        self._set_ant_display()
         self.pwr_lbl = QLabel('PWR —')
         self.pwr = QSlider(Qt.Orientation.Horizontal); self.pwr.setRange(0, 110)
         self.pwr.sliderReleased.connect(lambda: self.radio.send(f'PC{self.pwr.value():03d};'))
         self.pwr.valueChanged.connect(lambda v: self.pwr_lbl.setText(f'PWR {v}'))   # live
         r0 = QHBoxLayout()
-        for wdg in (self.send_mode_btn, self.ptt_btn, self.tune_btn, self.atutune_btn, self.atu_btn):
+        for wdg in (self.send_mode_btn, self.ptt_btn, self.tune_btn, self.atutune_btn,
+                    self.atu_btn, self.ant_btn):
             r0.addWidget(wdg)
         grid.addLayout(r0, 0, 0, 1, 4)
         grid.addWidget(self.pwr_lbl, 1, 0); grid.addWidget(self.pwr, 1, 1, 1, 3)
@@ -931,6 +978,8 @@ class K3Panel(QWidget):
 
     def _on_send_mode(self, vox):
         self.send_mode_btn.setText('VOX' if vox else 'PTT')
+        self.send_mode_btn.setStyleSheet(
+            'background-color: %s; font-weight: bold;' % ('limegreen' if vox else 'gold'))
         self.ptt_btn.setEnabled(not vox)
         if not vox and self._vox_keyed:            # leaving VOX while keyed: drop TX
             self._vox_keyed = False
@@ -1025,6 +1074,31 @@ class K3Panel(QWidget):
         self.atu_btn.setText('ATU In' if self._atu_inline else 'ATU Out')
         self.atu_btn.setStyleSheet(
             'background-color: %s;' % ('limegreen' if self._atu_inline else 'gold'))
+
+    def _on_ant_toggle(self):
+        self._ant = 2 if self._ant == 1 else 1
+        self.radio.send(f'AN{self._ant};')         # switch the K3 antenna
+        self._set_ant_display()
+        self.settings.setValue('ant', self._ant)
+
+    def _ant_menu(self, pos):
+        m = QMenu(self)
+        a1 = m.addAction('Mark as ANT 1 (no command)')
+        a2 = m.addAction('Mark as ANT 2 (no command)')
+        act = m.exec(self.ant_btn.mapToGlobal(pos))
+        if act == a1:
+            self._ant = 1
+        elif act == a2:
+            self._ant = 2
+        else:
+            return
+        self._set_ant_display()
+        self.settings.setValue('ant', self._ant)
+
+    def _set_ant_display(self):
+        self.ant_btn.setText(f'ANT {self._ant}')
+        self.ant_btn.setStyleSheet(
+            'background-color: %s;' % ('#4da3ff' if self._ant == 1 else '#ffb74d'))
 
     def _on_essb(self, on):
         self.radio.send(f'ES{1 if on else 0};')
@@ -1284,6 +1358,10 @@ class K3Panel(QWidget):
         elif base == 'AP':
             if self.cw_macros is not None:
                 self.cw_macros.set_apf(val == '1')
+        elif base == 'AN' and val.strip() in ('1', '2'):
+            self._ant = int(val.strip())
+            self._set_ant_display()
+            self.settings.setValue('ant', self._ant)
         elif base == 'CP' and val.isdigit():
             self.cmp.blockSignals(True); self.cmp.setValue(int(val)); self.cmp.blockSignals(False)
             self.cmp_lbl.setText(str(int(val)))
@@ -1458,6 +1536,7 @@ class CWMacros(QWidget):
         outer = QVBoxLayout(self)
         self.tabs = QTabWidget()
         self.tabs.addTab(self._main_tab(), 'CW')
+        self.tabs.addTab(self._edit_tab(), 'Edit')
         self.tabs.addTab(self._settings_tab(), 'Settings')
         outer.addWidget(self.tabs)
 
@@ -1482,9 +1561,6 @@ class CWMacros(QWidget):
         self.apf_btn.clicked.connect(lambda on: self.panel.radio.send(f'AP{1 if on else 0};'))
         top.addWidget(self.apf_btn)
         top.addStretch(1)
-        self.edit_chk = QCheckBox('Edit')
-        self.edit_chk.setToolTip('When checked, clicking a button edits it instead of sending.')
-        top.addWidget(self.edit_chk)
         stop = QPushButton('Stop'); stop.clicked.connect(self._stop)
         stop.setStyleSheet('background-color: #e53935; color: white;')
         top.addWidget(stop)
@@ -1512,7 +1588,8 @@ class CWMacros(QWidget):
         self.sent_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         lay.addWidget(self.sent_lbl)
         note = QLabel('Tags: <MYCALL> <CALL> <RST> <CNTR> <INCR> <DECR> <CLRLOG> · '
-                      'prosigns <KN> <AR> <BT> <AS> <SK> <VE>. Right-click a button to edit.')
+                      'prosigns <KN> <AR> <BT> <AS> <SK> <VE>. Edit buttons on the Edit tab '
+                      '(or right-click a button).')
         note.setStyleSheet('color: gray;'); note.setWordWrap(True); lay.addWidget(note)
         lay.addStretch(1)
         return w
@@ -1527,7 +1604,12 @@ class CWMacros(QWidget):
             b = QPushButton(); b.setMinimumHeight(36)
             b.clicked.connect(lambda _=False, i=i: self._on_button(i))
             b.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-            b.customContextMenuRequested.connect(lambda _pos, i=i: self._edit_macro(i))
+            # Right-click jumps to the Edit tab and focuses this macro. No modal
+            # dialog is used anywhere -- opening one from a button's own click
+            # handler leaves the button stuck 'pressed' with a mouse grab on
+            # macOS, which locked out further clicks.
+            b.customContextMenuRequested.connect(
+                lambda _pos, i=i: self._focus_macro_edit(i))
             self.buttons.append(b)
             self.grid_lay.addWidget(b, i // self.cols, i % self.cols)
         self._refresh_buttons()
@@ -1584,6 +1666,7 @@ class CWMacros(QWidget):
         self.s.setValue('cw_rows', self.rows); self.s.setValue('cw_cols', self.cols); self.s.sync()
         self._save_macros()
         self._rebuild_grid()
+        self._rebuild_edit_grid()
 
     # ---------- helpers ----------
     def _refresh_buttons(self):
@@ -1642,10 +1725,7 @@ class CWMacros(QWidget):
         return re.sub(r'<([A-Za-z]+)>', tag, value)
 
     def _on_button(self, i):
-        if self.edit_chk.isChecked():
-            self._edit_macro(i)
-        else:
-            self._send(self.macros[i][1])
+        self._send(self.macros[i][1])
 
     def _send(self, value):
         text = self.expand(value).strip()
@@ -1667,22 +1747,58 @@ class CWMacros(QWidget):
             self.panel.radio.send('KY @;')        # '@' ends the CW message (K3/K4)
         self.sent_lbl.setText('Stopped.')
 
-    def _edit_macro(self, i):
-        label, value = self.macros[i]
-        dlg = QDialog(self); dlg.setWindowTitle(f'Edit macro {i + 1}')
-        g = QGridLayout(dlg)
-        g.addWidget(QLabel('Label'), 0, 0)
-        le_label = QLineEdit(label); g.addWidget(le_label, 0, 1)
-        g.addWidget(QLabel('CW text'), 1, 0)
-        le_val = QLineEdit(value); le_val.setMinimumWidth(340); g.addWidget(le_val, 1, 1)
-        hint = QLabel('Tags: ' + ' '.join(f'<{t}>' for t in self.TAGS))
-        hint.setStyleSheet('color: gray;'); hint.setWordWrap(True); g.addWidget(hint, 2, 0, 1, 2)
-        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        bb.accepted.connect(dlg.accept); bb.rejected.connect(dlg.reject)
-        g.addWidget(bb, 3, 0, 1, 2)
-        if dlg.exec():
-            self.macros[i] = [le_label.text(), le_val.text()]
-            self._save_macros(); self._refresh_buttons()
+    # ---------- inline macro editor (Edit tab; no modal dialogs) ----------
+    def _edit_tab(self):
+        w = QWidget(); lay = QVBoxLayout(w)
+        hdr = QLabel('Edit macro buttons. Label is what shows on the button; '
+                     'CW text is what is sent. Changes save as you leave a field.')
+        hdr.setStyleSheet('color: gray;'); hdr.setWordWrap(True); lay.addWidget(hdr)
+        self.edit_fields = []
+        self.edit_host = QWidget(); self.edit_lay = QGridLayout(self.edit_host)
+        self.edit_lay.setColumnStretch(2, 1)
+        scroll = QScrollArea(); scroll.setWidgetResizable(True); scroll.setWidget(self.edit_host)
+        lay.addWidget(scroll, 1)
+        tags = QLabel('Tags: ' + ' '.join(f'<{t}>' for t in self.TAGS) +
+                      '  ·  prosigns ' + ' '.join(f'<{t}>' for t in self.PROSIGNS))
+        tags.setStyleSheet('color: gray;'); tags.setWordWrap(True); lay.addWidget(tags)
+        self._rebuild_edit_grid()
+        return w
+
+    def _rebuild_edit_grid(self):
+        if not hasattr(self, 'edit_lay'):
+            return
+        while self.edit_lay.count():
+            it = self.edit_lay.takeAt(0)
+            if it.widget():
+                it.widget().setParent(None)
+        self.edit_fields = []
+        self.edit_lay.addWidget(QLabel('#'), 0, 0)
+        self.edit_lay.addWidget(QLabel('Label'), 0, 1)
+        self.edit_lay.addWidget(QLabel('CW text'), 0, 2)
+        for i in range(len(self.macros)):
+            label, value = self.macros[i]
+            self.edit_lay.addWidget(QLabel(str(i + 1)), i + 1, 0)
+            le_l = QLineEdit(label); le_l.setFixedWidth(120)
+            le_v = QLineEdit(value)
+            le_l.editingFinished.connect(lambda i=i: self._on_edit_field(i))
+            le_v.editingFinished.connect(lambda i=i: self._on_edit_field(i))
+            self.edit_lay.addWidget(le_l, i + 1, 1)
+            self.edit_lay.addWidget(le_v, i + 1, 2)
+            self.edit_fields.append((le_l, le_v))
+
+    def _on_edit_field(self, i):
+        if i >= len(self.edit_fields) or i >= len(self.macros):
+            return
+        le_l, le_v = self.edit_fields[i]
+        self.macros[i] = [le_l.text(), le_v.text()]
+        self._save_macros(); self._refresh_buttons()
+
+    def _focus_macro_edit(self, i):
+        # Right-clicking a button jumps to the Edit tab and focuses its text.
+        self.tabs.setCurrentIndex(1)
+        if i < len(self.edit_fields):
+            self.edit_fields[i][1].setFocus()
+            self.edit_fields[i][1].selectAll()
 
     # ---------- sync from the radio ----------
     def set_wpm(self, v):
@@ -1696,9 +1812,22 @@ class CWMacros(QWidget):
         self.apf_btn.blockSignals(True); self.apf_btn.setChecked(on); self.apf_btn.blockSignals(False)
 
 
+def resource_path(name):
+    # Locate a bundled resource both in development and inside a PyInstaller
+    # one-file/one-dir build (where data files live under sys._MEIPASS).
+    base = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, name)
+
+
 def main():
     app = QApplication(sys.argv)
+    app.setApplicationName('k3panel')
+    icon = QIcon(resource_path('k3panel.png'))
+    if not icon.isNull():
+        app.setWindowIcon(icon)
     win = K3Panel()
+    if not icon.isNull():
+        win.setWindowIcon(icon)
     win.resize(470, 500)
     win.show()
     sys.exit(app.exec())

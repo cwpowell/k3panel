@@ -94,6 +94,15 @@ class RrcLink:
     def __init__(self, host, password, mode=14, ua_id='001efd018ad2', bind_ip='0.0.0.0',
                  ports=(SIP_PORT, AUDIO_PORT, CMD_PORT), log=print):
         self.host, self.password, self.mode, self.ua_id = host, password, mode, ua_id
+        # Resolve the host to a numeric IP once, here at connect time, so that
+        # no later sendto() ever blocks on DNS. Over a hostname / Tailscale
+        # name, per-send getaddrinfo can stall the GUI thread during a
+        # multi-chunk CW macro burst (each KY chunk is its own sendto) -- the
+        # classic 'macro button greys out and hangs, sends nothing' symptom.
+        try:
+            self.host = socket.gethostbyname(self.host)
+        except OSError:
+            pass  # unresolvable now; fall back to per-call resolution as before
         self.rport = ports                          # remote ports (same numbers locally)
         self.log = log
         self.local_ip = local_ip_toward(host)

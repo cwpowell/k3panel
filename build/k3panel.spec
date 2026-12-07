@@ -18,6 +18,16 @@ _src = open(os.path.join(ROOT, 'k3panel.py'), encoding='utf-8').read()
 _m = _re.search(r"__version__\s*=\s*'([^']+)'", _src)
 VERSION = _m.group(1) if _m else '0.0.0'
 
+# App icon: .icns for macOS, .ico for Windows, .png everywhere (loaded at
+# runtime via resource_path for the dock/tray/window).
+ASSETS = os.path.join(ROOT, 'assets')
+if sys.platform == 'darwin':
+    ICON = os.path.join(ASSETS, 'k3panel.icns')
+elif sys.platform.startswith('win'):
+    ICON = os.path.join(ASSETS, 'k3panel.ico')
+else:
+    ICON = os.path.join(ASSETS, 'k3panel.png')
+
 # numpy, sounddevice (incl. its PortAudio binary) and PyQt6 are handled by
 # PyInstaller's built-in / contrib hooks; we only need to name our own modules
 # (catbridge is imported lazily, so it must be listed explicitly).
@@ -25,7 +35,7 @@ a = Analysis(
     [os.path.join(ROOT, 'k3panel.py')],
     pathex=[ROOT],
     binaries=[],
-    datas=[],
+    datas=[(os.path.join(ASSETS, 'k3panel.png'), '.')],
     hiddenimports=['catbridge', 'rrclink', 'sounddevice', 'numpy'],
     hookspath=[],
     runtime_hooks=[],
@@ -37,12 +47,12 @@ pyz = PYZ(a.pure, a.zipped_data)
 if sys.platform == 'darwin':
     # onedir + .app bundle (the reliable form on macOS; handles mic permission)
     exe = EXE(pyz, a.scripts, [], exclude_binaries=True,
-              name='k3panel', console=False)
+              name='k3panel', console=False, icon=ICON)
     coll = COLLECT(exe, a.binaries, a.zipfiles, a.datas, name='k3panel')
     app = BUNDLE(
         coll,
         name='k3panel.app',
-        icon=None,
+        icon=ICON,
         bundle_identifier='com.nk8o.k3panel',
         info_plist={
             'NSMicrophoneUsageDescription':
@@ -56,4 +66,4 @@ else:
     # onefile single executable for Windows / Linux
     exe = EXE(pyz, a.scripts, a.binaries, a.zipfiles, a.datas, [],
               name='k3panel', console=False, strip=False, upx=False,
-              runtime_tmpdir=None)
+              runtime_tmpdir=None, icon=ICON)

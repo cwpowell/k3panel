@@ -5,6 +5,83 @@ MAJOR.MINOR.PATCH. The running version is shown in the window title and on the
 Server tab, and is the single source in `k3panel.py` (`__version__`) that the
 build scripts read.
 
+## [0.5.0] - 2026-12-07
+
+Added
+- Antenna select button (ANT 1 / ANT 2) on the Radio tab, next to the ATU
+  button. Toggles the K3 antenna via the `AN` command, reads the real state back
+  on connect (`AN;` added to the startup queries), reflects any front-panel
+  change, and saves the selection across restarts. Like the ATU button, it is
+  correctable: right-click to set the shown state without sending a command.
+- Application icon (prominent **K3** with an antenna and radio waves), bundled as
+  `.icns` (macOS), `.ico` (Windows) and `.png` (Linux / dock / tray). The icon is
+  set at runtime for the window and dock/tray and embedded in all three installer
+  builds. Source `assets/k3panel.svg` plus rendered sizes live in `assets/`.
+
+Changed
+- CI: added `timeout-minutes` to the linux/macos/windows build jobs so a hung
+  runner fails fast instead of burning the default 6-hour budget.
+
+## [0.4.5] - 2026-12-07
+
+Changed
+- Macro editing moved to its own **Edit** tab (CW / Edit / Settings), modelled on
+  K4-Companion. Each macro is a plain inline Label + CW-text field that saves as
+  you leave it. This removes the modal edit dialog entirely — the deferral in
+  0.4.4 was not enough, because any modal opened from a button context still left
+  buttons greyed/locked on macOS. With no modal anywhere, the lockup cannot
+  happen. Right-clicking a macro button jumps to the Edit tab and focuses that
+  macro; the main-tab "Edit" checkbox is gone.
+
+## [0.4.4] - 2026-12-07
+
+Fixed
+- CW macro window locked up after editing a macro. The edit dialog was opened
+  synchronously from inside the button's own click / right-click handler, so the
+  button never received its mouse-release: on macOS it stayed stuck in the
+  "pressed" (greyed) state and kept an implicit mouse grab, which froze the
+  window to further clicks. The edit dialog is now opened on the next event-loop
+  tick (QTimer.singleShot(0, ...)) so the button releases cleanly first. The
+  edit handler is also re-entrancy-guarded and disposes the dialog afterwards.
+
+## [0.4.3] - 2026-12-07
+
+Fixed
+- CW keying now follows the KY command spec exactly. The buffer is 24 characters
+  (not 20), and the old format sent a stray trailing space (`KY text ;`). Text
+  longer than one buffer was split into 20-char pieces and the two `KY` commands
+  raced, dropping characters from the start and end of the message (e.g.
+  "testing 5h3dx testing" came through truncated at both ends).
+  - Text up to 24 chars is now sent as a single `KY text;` (one blank, no
+    trailing space).
+  - Longer text is split on word boundaries into <=24-char pieces, each sent as
+    `KYW<piece>;`. The `W` (wait) form makes the K3 finish sending each piece
+    before it processes the next, so nothing is dropped.
+- CW sends now run on a short daemon thread, so pressing a macro (or editing one
+  and pressing it again) can never stall the GUI even on a slow remote link.
+
+## [0.4.2] - 2026-12-07
+
+Fixed
+- CW macro buttons could still grey out and hang, sending nothing — root cause
+  was DNS, not the CW path. `self.host` kept the typed hostname and every
+  `sendto()` re-resolved it; a macro expands to several KY chunks, so a burst
+  fired several back-to-back `getaddrinfo` lookups on the GUI thread. Over a
+  hostname / Tailscale name that stalls the whole window (a single short command
+  is one cached lookup, so it slips through — which is why isolated commands
+  "worked" while macros froze). The host is now resolved to a numeric IP once at
+  connect time, so no `sendto()` ever touches DNS again.
+
+## [0.4.1] - 2026-12-07
+
+Fixed
+- CW macro buttons still hung: CW sending moved out of rrclink and into the panel.
+  send_cw now sends 'KY <text> ;' (NK8O's proven format) in <=20-char chunks via
+  the normal command path — no sleeps, never blocks the GUI, and self-contained in
+  k3panel.py (no rrclink update needed).
+- PTT/VOX button on the Radio tab is now colored — green for VOX, gold for PTT —
+  and the Audio-tab per-mode keying checkboxes update it responsively.
+
 ## [0.4.0] - 2026-12-07
 
 Fixed

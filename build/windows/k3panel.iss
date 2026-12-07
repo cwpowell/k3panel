@@ -25,6 +25,7 @@ Compression=lzma2
 SolidCompression=yes
 ArchitecturesInstallIn64BitMode=x64compatible
 WizardStyle=modern
+SetupIconFile=assets\k3panel.ico
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
