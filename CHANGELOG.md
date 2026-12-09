@@ -5,6 +5,87 @@ MAJOR.MINOR.PATCH. The running version is shown in the window title and on the
 Server tab, and is the single source in `k3panel.py` (`__version__`) that the
 build scripts read.
 
+## [0.9.7a] - 2026-12-09
+
+Added
+- **Spot button** (on the RIT / XIT / Split row): plays a local tone at the
+  current CW pitch for zero-beat tuning. It's a toggle, runs through the selected
+  output device, and never keys the radio.
+
+Changed
+- The CW-window button is now a compact **CW** button (same width as RIT),
+  no longer stretching the window horizontally.
+- **Audio codec and the selected input/output devices now save with each
+  connection profile**, alongside IP / port / password.
+- Removed the empty gap between the power slider and the status bar on the Radio
+  tab (the group now sits flush above the status line).
+
+(0.9.7a is a UI/usability touch-up on 0.9.7 — the letter leaves room before 1.0.0.
+The audio-codec and port work from 0.9.4-0.9.7 is unchanged.)
+
+## [0.9.7] - 2026-12-09
+
+Changed
+- **Playback now runs at the codec's native sample rate** (12 kHz for A-law 12k)
+  and is upsampled once, cleanly, to the sound-card rate. 0.9.6 squashed 12 kHz
+  down to 8 kHz with an unfiltered per-packet resample, which aliased and sounded
+  rough; that step is gone. You now get the full codec bandwidth and smoother
+  audio. The mic/TX path still runs at 8 kHz (resampled up on the way out), so CW
+  and SSB transmit are unaffected.
+- The spectral-subtraction noise reduction now runs at the active RX rate.
+
+Fixed
+- The status-line RTP message is now meaningful: on a good connection it logs a
+  one-line confirmation (e.g. `Audio RX: ALAW12 (pt=103, 12000 Hz, 96 samples/pkt)`),
+  and it only shows a raw-format warning when the incoming payload type does
+  **not** match the selected codec — a direct cue to fix the Audio codec setting.
+
+## [0.9.6] - 2026-12-09
+
+Fixed
+- **No RX audio on the A-law 12 kHz codec.** A live capture showed the box
+  sends RTP payload type **103** for "A-law 12 kHz", which the client wasn't
+  matching, so every audio packet was silently dropped. pt=103 is now decoded
+  as A-law at a 12 kHz clock and resampled down to the internal 8 kHz pipeline,
+  so playback is at the correct pitch. The `3: A-law 12 kHz` codec entry now
+  maps to this (previously it fell back to 8 kHz A-law).
+
+Changed
+- The RTP 4-byte payload prefix is now understood: it is `00 00` followed by the
+  per-packet sample count as a little-endian uint16 (8 kHz = 160 → `00 00 a0 00`,
+  12 kHz = 96 → `00 00 60 00`). Outgoing audio builds this prefix from the actual
+  sample count, and incoming audio is resampled to/from 8 kHz per the codec's
+  native rate. The SDP offer now also advertises `rtpmap:103 PCMAMB/12000`.
+
+## [0.9.5] - 2026-12-09
+
+Changed
+- **The SIP password is now optional.** Some RemoteRig boxes are configured
+  with no SIP password; k3panel no longer refuses to connect when the field is
+  blank. Only the radio IP is required now. (The digest already handled a blank
+  password correctly — the fixed `x5atd` salt is still applied — so this is a
+  UI-validation change only, with no change to the wire protocol.)
+
+## [0.9.4] - 2026-12-09
+
+Added
+- **Audio codec selector** on the Server tab, mirroring the RemoteRig box's
+  "Audio codec" menu numbering (0 A-law 8 kHz, 1 linear 12-bit 8 kHz,
+  2 linear 16-bit 8 kHz, 3 A-law 12 kHz). Pick the entry your RRC box is set to.
+  Verified end-to-end: #2 (linear 16-bit) and #0 (A-law 8 kHz, G.711). #1 and #3
+  are accepted but currently decode as 16-bit until their wire format is confirmed
+  on-air — the transport now logs the first few incoming RTP frames as
+  `RX RTP: pt=… len=… head=…` to make that capture easy.
+- **Non-standard / reversed ports.** The Start-port field now also accepts an
+  explicit `SIP,audio,cmd` triple (e.g. `13003,13004,13005`) for boxes whose
+  three UDP ports aren't the usual consecutive ascending set. A single number
+  still means "this port and the next two".
+
+Fixed
+- SIP `Via` and SDP media ports were built from hard-coded module constants
+  instead of the ports actually in use — latent since the configurable-port work
+  and would have broken any non-45025 base (including the new 13000 default).
+
 ## [0.9.3] - 2026-12-09
 
 Changed

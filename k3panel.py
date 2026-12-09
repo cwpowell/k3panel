@@ -57,7 +57,7 @@ from PyQt6.QtWidgets import (                                      # noqa: E402
 
 # Single source of truth for the app version. The window title shows it, the
 # Server tab shows it, and the build scripts read it from here (see build/).
-__version__ = '0.9.3'
+__version__ = '0.9.7a'
 
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
@@ -89,6 +89,44 @@ def list_audio_devices():
         return ins, outs
     except Exception:
         return [], []
+
+
+class SpotTone:
+    """A locally-generated sine tone for zero-beat tuning (the 'Spot' button).
+    It plays continuously through the chosen output device until stopped; it is
+    independent of the radio link and never keys the transmitter."""
+
+    def __init__(self, hz=600, device=None, level=0.2):
+        import numpy as np
+        import sounddevice as sd
+        self.np, self.sd = np, sd
+        self.hz = max(100, min(3000, int(hz)))
+        self.level = level
+        self.phase = 0.0
+        self.rate = 48000
+        try:
+            sd.check_output_settings(samplerate=self.rate, channels=1, dtype='int16', device=device)
+        except Exception:
+            self.rate = 8000
+        self.stream = sd.OutputStream(samplerate=self.rate, channels=1, dtype='int16',
+                                      device=device, callback=self._cb)
+
+    def _cb(self, outdata, frames, t, status):
+        np = self.np
+        w = 2 * np.pi * self.hz / self.rate
+        n = np.arange(frames)
+        s = np.sin(self.phase + w * n) * self.level * 32767.0
+        self.phase = float((self.phase + w * frames) % (2 * np.pi))
+        outdata[:, 0] = s.astype(np.int16)
+
+    def start(self):
+        self.stream.start()
+
+    def stop(self):
+        try:
+            self.stream.stop(); self.stream.close()
+        except Exception:
+            pass
 
 
 # ---- click-a-digit frequency display ----------------------------------------
@@ -192,6 +230,7 @@ class K3Radio(QObject):
         self.params = {}
         self.connected = False
         self.ptt = False
+        self._codec = 'L16'                      # applied to the link at connect
         # CAT arbiter: every query is tagged with who asked (the panel, or a
         # bridge client), so each reply is routed back only to that asker. The
         # panel always sees every reply (for its display + meters); bridge
@@ -219,11 +258,17 @@ class K3Radio(QObject):
             self.sig_state.emit('error', str(e)); return False
         self.link.on_cat = self._on_cat
         self.link.on_state = self._on_state
+        self.link.set_codec(self._codec)
         try:
             self.link.start()
         except Exception as e:
             self.sig_state.emit('error', str(e)); self.link = None; return False
         return True
+
+    def set_codec(self, name):
+        self._codec = name or 'L16'
+        if self.link is not None:
+            self.link.set_codec(self._codec)
 
     def _on_state(self, state, info=''):
         self.connected = (state == 'connected')
@@ -385,6 +430,7 @@ class K3Panel(QWidget):
         self.bridge = None                         # CAT bridge (WSJT-X/FreeDV/loggers)
         self.cw_macros = None                      # CW macros pop-out window
         self.keyer = None                          # MIDI/Vail keyer (vailkeyer.MidiKeyer)
+        self.spot = None                           # local zero-beat Spot tone
         self._saved_ml = None                      # K3 monitor level saved while muted
         self._shutting_down = False                # app close vs. CW-window close
         self._cur_mode_class = None                # 'cw'/'ssb'/'data'/'amfm' for keying
@@ -475,7 +521,8 @@ class K3Panel(QWidget):
         lay.addWidget(self._meter_gain_group())
         lay.addWidget(self._noise_group())
         lay.addWidget(self._tx_group())
-        lay.addStretch(1)
+        # no trailing stretch: the TX group (with the power slider) sits flush
+        # above the status bar instead of leaving a gap at the bottom.
         return w
 
     def _noise_group(self):
@@ -585,12 +632,12 @@ class K3Panel(QWidget):
         self.bw_box_b.activated.connect(self._apply_bw_b)
         grid.addWidget(QLabel('B: Mode'), 1, 0); grid.addWidget(self.mode_box_b, 1, 1)
         grid.addWidget(QLabel('BW'), 1, 2); grid.addWidget(self.bw_box_b, 1, 3)
-        # CW window button, tucked in line with the VFO B mode/bandwidth row
-        self.macros_btn = QPushButton('CW window')
-        self.macros_btn.setToolTip('CW macros, keyer speed, sidetone, QSK, APF and keying '
-                                   'device. Opens automatically when VFO A is set to CW.')
+        # small "CW" button, tucked in line with the VFO B mode/bandwidth row
+        self.macros_btn = QPushButton('CW'); self.macros_btn.setFixedWidth(46)
+        self.macros_btn.setToolTip('Open the CW window: macros, keyer speed, sidetone, QSK, APF '
+                                   'and keying device. Opens automatically when VFO A is set to CW.')
         self.macros_btn.clicked.connect(self._open_cw_macros)
-        grid.addWidget(self.macros_btn, 1, 4, 1, 2)
+        grid.addWidget(self.macros_btn, 1, 4, 1, 1, Qt.AlignmentFlag.AlignLeft)
         self.rit_btn = QPushButton('RIT'); self.rit_btn.setCheckable(True); self.rit_btn.setFixedWidth(46)
         self.rit_btn.clicked.connect(lambda on: self._rit_xit('RT', on))
         self.xit_btn = QPushButton('XIT'); self.xit_btn.setCheckable(True); self.xit_btn.setFixedWidth(46)
@@ -602,8 +649,12 @@ class K3Panel(QWidget):
         clr = QPushButton('Clr'); clr.setFixedWidth(40); clr.clicked.connect(self._rit_clear)
         self.split_btn = QPushButton('Split'); self.split_btn.setCheckable(True); self.split_btn.setFixedWidth(50)
         self.split_btn.clicked.connect(self._on_split)
+        self.spot_btn = QPushButton('Spot'); self.spot_btn.setCheckable(True); self.spot_btn.setFixedWidth(50)
+        self.spot_btn.setToolTip('Play a local tone at the CW pitch, for zero-beat tuning. '
+                                 'Toggles on/off; does not key the radio.')
+        self.spot_btn.toggled.connect(self._toggle_spot)
         row = QHBoxLayout()
-        for wdg in (self.rit_btn, self.xit_btn, dn, self.rit_off, up, clr, self.split_btn):
+        for wdg in (self.rit_btn, self.xit_btn, dn, self.rit_off, up, clr, self.split_btn, self.spot_btn):
             row.addWidget(wdg)
         row.addStretch(1)
         grid.addLayout(row, 2, 0, 1, 6)
@@ -678,6 +729,31 @@ class K3Panel(QWidget):
         grid.addLayout(r0, 0, 0, 1, 4)
         grid.addWidget(self.pwr_lbl, 1, 0); grid.addWidget(self.pwr, 1, 1, 1, 3)
         return g
+
+    def _cw_pitch_hz(self):
+        """The K3's CW pitch in Hz (CW param is tens of Hz), default 600."""
+        try:
+            return int(str(self.radio.params.get('CW', '60')).strip()) * 10
+        except (ValueError, AttributeError):
+            return 600
+
+    def _toggle_spot(self, on):
+        if on:
+            hz = self._cw_pitch_hz()
+            dev = self.out_combo.currentData() if hasattr(self, 'out_combo') else None
+            try:
+                self.spot = SpotTone(hz=hz, device=dev)
+                self.spot.start()
+                self.status.setText(f'Spot tone on ({hz} Hz).')
+            except Exception as e:
+                self.spot = None
+                self.status.setText(f'Spot tone unavailable: {e}')
+                self.spot_btn.blockSignals(True); self.spot_btn.setChecked(False)
+                self.spot_btn.blockSignals(False)
+        else:
+            if self.spot is not None:
+                self.spot.stop(); self.spot = None
+            self.status.setText('Spot tone off.')
 
     def _open_cw_macros(self, auto=False):
         if self.cw_macros is None:
@@ -1067,8 +1143,14 @@ class K3Panel(QWidget):
         self.ip_edit = QLineEdit(); self.ip_edit.setPlaceholderText('radio-side RRC IP')
         self.port_edit = QLineEdit('13000'); self.port_edit.setPlaceholderText('starting port')
         self.port_edit.setFixedWidth(90)
-        self.pw_edit = QLineEdit(); self.pw_edit.setPlaceholderText('SIP password')
+        self.port_edit.setToolTip('Usually one base port — SIP uses it, audio +1, command +2 '
+                                  '(RemoteRig default 13000).\nIf your box uses non-consecutive '
+                                  'or reversed ports, enter all three as "SIP,audio,cmd"\n'
+                                  '(e.g. 13003,13004,13005).')
+        self.pw_edit = QLineEdit(); self.pw_edit.setPlaceholderText('SIP password (leave blank if none)')
         self.pw_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.pw_edit.setToolTip('The SIP password set in the radio-side RemoteRig box. '
+                                'Leave blank if that box has no SIP password configured.')
         self.show_pw = QPushButton('Show'); self.show_pw.setCheckable(True); self.show_pw.setFixedWidth(54)
         self.show_pw.toggled.connect(lambda on: self.pw_edit.setEchoMode(
             QLineEdit.EchoMode.Normal if on else QLineEdit.EchoMode.Password))
@@ -1092,6 +1174,24 @@ class K3Panel(QWidget):
         del_btn.clicked.connect(self._delete_profile)
         prow.addWidget(save_btn); prow.addWidget(del_btn)
         grid.addLayout(prow, 3, 0, 1, 3)
+
+        self.codec_box = QComboBox()
+        # Labels mirror the RemoteRig "Audio codec" menu numbering so the user
+        # can pick the same entry the RRC box is set to. itemData is the key in
+        # rrclink.CODECS.  Only #2 (L16) and #0 (A-law 8k) are implemented;
+        # #1/#3 are listed so the numbering matches, but fall back to L16 until
+        # their wire format is confirmed on-air (watch the "RX RTP:" log lines).
+        self.codec_box.addItem('0: A-law 8 kHz',          'ALAW')
+        self.codec_box.addItem('1: linear 12-bit 8 kHz',  'L16')
+        self.codec_box.addItem('2: linear 16-bit 8 kHz',  'L16')
+        self.codec_box.addItem('3: A-law 12 kHz',         'ALAW12')
+        self.codec_box.setCurrentIndex(2)   # linear 16-bit 8 kHz (verified)
+        self.codec_box.setToolTip('Must match the "Audio codec" setting in the radio-side '
+                                  'RemoteRig box.\nVerified on-air: #0 (A-law 8 kHz), #2 (linear 16-bit),\n'
+                                  'and #3 (A-law 12 kHz, resampled to 8 kHz for playback).\n'
+                                  '#1 (12-bit) is accepted but decodes as 16-bit until confirmed.')
+        grid.addWidget(QLabel('Audio codec'), 4, 0)
+        grid.addWidget(self.codec_box, 4, 1, 1, 2)
         lay.addWidget(box)
 
         row = QHBoxLayout()
@@ -1139,6 +1239,17 @@ class K3Panel(QWidget):
         self.ip_edit.setText(prof.get('ip', ''))
         self.port_edit.setText(str(prof.get('port', '13000')))
         self.pw_edit.setText(prof.get('pw', ''))
+        if 'codec' in prof and hasattr(self, 'codec_box'):
+            try:
+                ci = int(prof['codec'])
+                if 0 <= ci < self.codec_box.count():
+                    self.codec_box.setCurrentIndex(ci)
+            except (ValueError, TypeError):
+                pass
+        if 'out_dev' in prof and hasattr(self, 'out_combo'):
+            self._restore_combo(self.out_combo, prof.get('out_dev'))
+        if 'in_dev' in prof and hasattr(self, 'in_combo'):
+            self._restore_combo(self.in_combo, prof.get('in_dev'))
         self.settings.setValue('profile_current', self.profile_combo.currentText().strip())
         self.settings.sync()
 
@@ -1148,9 +1259,16 @@ class K3Panel(QWidget):
             self.status.setText('Type a profile name first, then Save.')
             return
         d = self._load_profiles()
-        d[name] = {'ip': self.ip_edit.text().strip(),
-                   'port': self.port_edit.text().strip() or '13000',
-                   'pw': self.pw_edit.text()}
+        prof = {'ip': self.ip_edit.text().strip(),
+                'port': self.port_edit.text().strip() or '13000',
+                'pw': self.pw_edit.text()}
+        if hasattr(self, 'codec_box'):
+            prof['codec'] = self.codec_box.currentIndex()
+        if hasattr(self, 'out_combo'):
+            prof['out_dev'] = self.out_combo.currentData()
+        if hasattr(self, 'in_combo'):
+            prof['in_dev'] = self.in_combo.currentData()
+        d[name] = prof
         self._store_profiles(d)
         self.settings.setValue('profile_current', name); self.settings.sync()
         self._refresh_profile_combo(select=name)
@@ -1177,6 +1295,12 @@ class K3Panel(QWidget):
         self.ip_edit.setText(s.value('ip', ip or ''))
         self.port_edit.setText(str(s.value('port', port) or '13000'))
         self.pw_edit.setText(s.value('pw', ''))
+        try:
+            ci = int(s.value('codec_index', 2))
+        except (ValueError, TypeError):
+            ci = 2
+        if 0 <= ci < self.codec_box.count():
+            self.codec_box.setCurrentIndex(ci)
         # connection profiles: load the list, select the last-used, and migrate
         # any pre-profiles single connection into a "Default" profile.
         profs = self._load_profiles()
@@ -1228,6 +1352,7 @@ class K3Panel(QWidget):
         s = self.settings
         s.setValue('ip', self.ip_edit.text())
         s.setValue('port', self.port_edit.text())
+        s.setValue('codec_index', self.codec_box.currentIndex())
         s.setValue('pw', self.pw_edit.text())
         s.setValue('atu_inline', self._atu_inline)
         s.setValue('cw_wpm', self._cw_wpm)
@@ -1628,16 +1753,34 @@ class K3Panel(QWidget):
             self.status.setText('Disconnected.'); return
         host = self.ip_edit.text().strip()
         pw = self.pw_edit.text()
-        try:
-            base = int(self.port_edit.text().strip())
-        except ValueError:
-            base = 13000
-        if not host or not pw:
-            self.status.setText('Enter radio IP and SIP password (Server tab).')
+        ports = self._parse_ports(self.port_edit.text())
+        if ports is None:
+            self.status.setText('Port must be a number, or three "SIP,audio,cmd" ports.')
+            self.tabs.setCurrentWidget(self.server_tab); return
+        if not host:
+            self.status.setText('Enter the radio IP (Server tab).')
             self.tabs.setCurrentWidget(self.server_tab); return
         self._save_settings()
+        self.radio.set_codec(self.codec_box.currentData())   # match the RRC box
         self.status.setText('Connecting…')
-        self.radio.connect_radio(host, pw, (base, base + 1, base + 2))
+        self.radio.connect_radio(host, pw, ports)
+
+    @staticmethod
+    def _parse_ports(text):
+        """Accept a single base port (SIP, +1, +2) or an explicit 'SIP,audio,cmd'
+        triple for boxes whose ports aren't the usual consecutive ascending set."""
+        text = (text or '').strip()
+        if ',' in text:
+            try:
+                parts = [int(p) for p in text.split(',')]
+            except ValueError:
+                return None
+            return tuple(parts) if len(parts) == 3 else None
+        try:
+            base = int(text)
+        except ValueError:
+            return None
+        return (base, base + 1, base + 2)
 
     def on_state(self, state, info=''):
         if state == 'connected':
@@ -1829,6 +1972,8 @@ class K3Panel(QWidget):
             self.bridge.stop()
         if self.audio:
             self.audio.close()
+        if self.spot is not None:
+            self.spot.stop(); self.spot = None
         if self.keyer is not None:
             self.keyer.close()
         if self.cw_macros is not None:

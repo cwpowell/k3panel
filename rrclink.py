@@ -45,6 +45,81 @@ CH_PANEL, CH_HANDSHAKE, CH_KEEPALIVE, CH_CAT_IN, CH_CW, CH_CAT_OUT = 0, 1, 2, 3,
 RATE, FRAME = 8000, 160                       # 8 kHz, 20 ms frames
 AUDIO_PREFIX = b'\x00\x00\xa0\x00'
 SSRC = 0x12345678
+
+
+# ---- G.711 A-law companding (for the PCMAMB codec) -------------------------
+def _alaw_decode_table():
+    tab = []
+    for a in range(256):
+        av = a ^ 0x55
+        t = (av & 0x0f) << 4
+        seg = (av & 0x70) >> 4
+        if seg == 0:
+            t += 8
+        elif seg == 1:
+            t += 0x108
+        else:
+            t = (t + 0x108) << (seg - 1)
+        tab.append(t if (av & 0x80) else -t)
+    return tab
+
+_ALAW_DEC = _alaw_decode_table()                 # 256 -> int16
+# encode by nearest decoded value (optimal quantization), via a sorted table
+_ALAW_SORTED = sorted((v, c) for c, v in enumerate(_ALAW_DEC))
+_ALAW_VALS = [v for v, _ in _ALAW_SORTED]
+_ALAW_CODES = [c for _, c in _ALAW_SORTED]
+
+
+def alaw_decode(payload):
+    """A-law bytes -> int16 little-endian PCM bytes."""
+    return struct.pack('<%dh' % len(payload), *(_ALAW_DEC[b] for b in payload))
+
+
+def alaw_encode(pcm16le):
+    """int16 little-endian PCM bytes -> A-law bytes."""
+    import bisect
+    out = bytearray()
+    for (s,) in struct.iter_unpack('<h', pcm16le):
+        i = bisect.bisect_left(_ALAW_VALS, s)
+        if i <= 0:
+            out.append(_ALAW_CODES[0])
+        elif i >= len(_ALAW_VALS):
+            out.append(_ALAW_CODES[-1])
+        else:
+            out.append(_ALAW_CODES[i] if abs(_ALAW_VALS[i] - s) < abs(_ALAW_VALS[i - 1] - s)
+                       else _ALAW_CODES[i - 1])
+    return bytes(out)
+
+
+# Audio codecs the RemoteRig box can be set to. Each entry:
+#   payload type, RTP prefix bytes, encode(pcm16le)->payload, decode(payload)->pcm16le
+# The 4-byte RTP payload prefix is 00 00 <nsamples-u16-LE>: the 8 kHz formats
+# send 160 samples/packet (00 00 a0 00) and the 12 kHz A-law format sends 96
+# (00 00 60 00), confirmed from a live capture (pt=103, head "00 00 60 00 d5 55").
+# 0xD5/0x55 are A-law +0/-0, so pt=103 is A-law companded at a 12 kHz clock.
+# On RX we only need the prefix length (4) to strip it; on TX _send_rtp builds
+# the prefix from the actual sample count. 'rate' is the codec's native sample
+# rate; audio is resampled to/from the internal 8 kHz pipeline as needed.
+CODECS = {
+    'L16':      {'pt': 102, 'rate': 8000,  'enc': (lambda p: p), 'dec': (lambda p: p)},
+    'ALAW':     {'pt': 100, 'rate': 8000,  'enc': alaw_encode,   'dec': alaw_decode},
+    'ALAW12':   {'pt': 103, 'rate': 12000, 'enc': alaw_encode,   'dec': alaw_decode},
+}
+PREFIX_LEN = 4                                 # 00 00 + uint16-LE sample count
+
+
+def _resample_i16le(pcm_bytes, src_rate, dst_rate):
+    """Linear-resample a buffer of int16 LE PCM from src_rate to dst_rate.
+    Returns int16 LE bytes. A no-op when the rates match."""
+    if src_rate == dst_rate or not pcm_bytes:
+        return pcm_bytes
+    import numpy as np
+    x = np.frombuffer(pcm_bytes, dtype='<i2')
+    if len(x) < 2:
+        return pcm_bytes
+    n_out = max(1, int(round(len(x) * dst_rate / src_rate)))
+    xs = np.linspace(0, len(x) - 1, n_out)
+    return np.interp(xs, np.arange(len(x)), x).astype('<i2').tobytes()
 REALM, USERNAME = 'microbit', '1258'
 RRC_SALT = 'x5atd'          # fixed salt prepended to the SIP password before hashing
 
@@ -156,6 +231,9 @@ class RrcLink:
         self.cw_seq = 0
         self.t0 = time.monotonic()
         self.cw_wpm = 20     # keyer speed used in the channel-05 keying fields
+        self.codec = 'L16'   # audio codec to match the RRC box (see CODECS)
+        self._rtp_logged = 0 # how many mismatched RTP formats we've warned about
+        self._rx_confirmed = False   # logged the first good audio packet yet?
         self.running = False
 
     # ---------- SIP ----------
@@ -171,7 +249,7 @@ class RrcLink:
     def _request(self, method, cseq, branch, extra=(), ctype=None, body='', contact=True):
         to = f'<{self._uri()}>' + (f';tag={self.to_tag}' if self.to_tag else '')
         h = [f'{method} {self._uri()} SIP/2.0',
-             f'Via: SIP/2.0/UDP {self.local_ip}:{SIP_PORT};branch={branch}',
+             f'Via: SIP/2.0/UDP {self.local_ip}:{self.rport[0]};branch={branch}',
              f'From: "{USERNAME}"<sip:{self.local_ip}>;tag={self.from_tag}',
              f'To: {to}',
              f'Call-ID: {self.call_id}',
@@ -187,8 +265,9 @@ class RrcLink:
     def _sdp(self):
         ip = self.local_ip
         return (f'v=0\r\no=- 0 0 IN IP4 {ip}\r\ns=Microbit 1258\r\nc=IN IP4 {ip}\r\nt=0 0\r\n'
-                f'm=audio {AUDIO_PORT} RTP/AVP 8\r\nm=data {CMD_PORT} UDP\r\n'
-                'a=rtpmap:100 PCMAMB/8000\na=rtpmap:101 L12MB/8000\na=rtpmap:102 L16MB/8000\n')
+                f'm=audio {self.rport[1]} RTP/AVP 8\r\nm=data {self.rport[2]} UDP\r\n'
+                'a=rtpmap:100 PCMAMB/8000\na=rtpmap:101 L12MB/8000\na=rtpmap:102 L16MB/8000\n'
+                'a=rtpmap:103 PCMAMB/12000\n')
 
     def _sip_send(self, data):
         self.sip_sock.sendto(data, (self.host, self.rport[0]))
@@ -451,15 +530,51 @@ class RrcLink:
             pass
 
     def _send_rtp(self, pcm):
-        hdr = struct.pack('>BBHII', 0x80, 102, self.tx_seq & 0xffff, self.tx_ts & 0xffffffff, SSRC)
-        self.rtp_sock.sendto(hdr + AUDIO_PREFIX + pcm, (self.host, self.rport[1]))
-        self.tx_ts += FRAME
+        # pcm is int16 LE at 8 kHz; resample to the codec's rate, encode, and frame
+        # it. The 4-byte prefix is 00 00 + uint16-LE sample count (see CODECS note).
+        c = CODECS.get(self.codec, CODECS['L16'])
+        pcm = _resample_i16le(pcm, RATE, c['rate'])
+        nsamp = len(pcm) // 2
+        payload = c['enc'](pcm)
+        prefix = b'\x00\x00' + struct.pack('<H', nsamp)
+        hdr = struct.pack('>BBHII', 0x80, c['pt'], self.tx_seq & 0xffff,
+                          self.tx_ts & 0xffffffff, SSRC)
+        self.rtp_sock.sendto(hdr + prefix + payload, (self.host, self.rport[1]))
+        self.tx_ts += nsamp
+
+    def set_codec(self, name):
+        if name in CODECS:
+            self.codec = name
+
+    def rx_rate(self):
+        """Native sample rate of the selected codec (Hz)."""
+        return CODECS.get(self.codec, CODECS['L16'])['rate']
 
     def _handle_rtp(self, data):
-        if len(data) < 16 or data[1] & 0x7f != 102:
+        if len(data) < 12:
             return
+        pt = data[1] & 0x7f
+        body = data[12:]
+        c = CODECS.get(self.codec, CODECS['L16'])
+        if pt != c['pt']:
+            # The box is sending a payload type that doesn't match the selected
+            # codec: warn once (throttled) with the raw format so the user can
+            # correct the codec setting (or so an unknown format can be captured).
+            if self._rtp_logged < 3:
+                self._rtp_logged += 1
+                self.log(f'Audio codec mismatch: box is sending pt={pt} '
+                         f'(len={len(body)} head={body[:8].hex(" ")}), app set to '
+                         f'{self.codec} (pt={c["pt"]}). Check the Audio codec setting.')
+            return                                   # not the codec we're set to
+        if not self._rx_confirmed:
+            self._rx_confirmed = True
+            nsamp = struct.unpack('<H', body[2:4])[0] if len(body) >= 4 else 0
+            self.log(f'Audio RX: {self.codec} (pt={pt}, {c["rate"]} Hz, {nsamp} samples/pkt)')
         seq = struct.unpack('>H', data[2:4])[0]
-        self.on_rx_audio(seq, data[16:])
+        pcm = c['dec'](body[PREFIX_LEN:])            # strip prefix, decode to int16 LE
+        # Deliver at the codec's native rate; the player resamples once, cleanly,
+        # straight to the sound-card rate (upsampling, so no aliasing).
+        self.on_rx_audio(seq, pcm)
 
     # ---------- main loop ----------
     def start(self):
@@ -667,7 +782,6 @@ class AudioIO:
         self.next_seq = None
         self.primed = False                          # prime to target once, then flow
         self.lock = threading.Lock()
-        self.dev_rate = RATE
         self.in_device = in_device
         self.out_device = out_device
         # Local playback controls, independent of the radio's own AF gain (AG):
@@ -675,11 +789,23 @@ class AudioIO:
         self.play_gain = 1.0                         # 0.0 - ~2.0, software volume
         self.muted = False
         self.latency = latency                       # None, 'low', 'high', or seconds
+        # Playback runs at the RX codec's NATIVE rate (e.g. 12 kHz for A-law 12k),
+        # upsampled once to the sound-card rate -- no downsample, no aliasing, and
+        # the full codec bandwidth is preserved. The mic/TX path stays at 8 kHz
+        # (_send_rtp resamples it up to the codec rate on the way out).
+        self.src_rate = getattr(link, 'rx_rate', lambda: RATE)()
+        self.out_dev_rate = self.src_rate
         try:
-            sd.check_output_settings(samplerate=RATE, channels=1, dtype='int16', device=out_device)
+            sd.check_output_settings(samplerate=self.src_rate, channels=1, dtype='int16', device=out_device)
         except Exception:
-            self.dev_rate = 48000
-        self.ratio = self.dev_rate // RATE
+            self.out_dev_rate = 48000
+        self.out_ratio = max(1, self.out_dev_rate // self.src_rate)
+        self.in_dev_rate = RATE
+        try:
+            sd.check_input_settings(samplerate=RATE, channels=1, dtype='int16', device=in_device)
+        except Exception:
+            self.in_dev_rate = 48000
+        self.in_ratio = max(1, self.in_dev_rate // RATE)
         link.mic_level = 0                           # 0-100, peak of captured mic audio
         # record + report the devices actually in use (so the UI can show them)
         self.out_name = '?'
@@ -696,18 +822,18 @@ class AudioIO:
             pass
         self.pending = np.zeros(0, dtype=np.int16)
         self._last_sample = 0                        # continuity anchor for upsampling
-        self.nr = SpectralNR(np, RATE)               # spectral-subtraction NR (8 kHz)
+        self.nr = SpectralNR(np, self.src_rate)      # spectral-subtraction NR (at RX rate)
         out_kw = {} if latency is None else {'latency': latency}
-        self.out = sd.OutputStream(samplerate=self.dev_rate, channels=1, dtype='int16',
-                                   blocksize=FRAME * self.ratio, device=out_device,
+        self.out = sd.OutputStream(samplerate=self.out_dev_rate, channels=1, dtype='int16',
+                                   blocksize=FRAME * self.out_ratio, device=out_device,
                                    callback=self._out_cb, **out_kw)
         self.out.start()
         self.inp = None
         if mic:
             self.mic_acc = np.zeros(0, dtype=np.int16)
             try:
-                self.inp = sd.InputStream(samplerate=self.dev_rate, channels=1, dtype='int16',
-                                          blocksize=FRAME * self.ratio, device=in_device, callback=self._in_cb)
+                self.inp = sd.InputStream(samplerate=self.in_dev_rate, channels=1, dtype='int16',
+                                          blocksize=FRAME * self.in_ratio, device=in_device, callback=self._in_cb)
                 self.inp.start()
             except Exception as e:
                 log(f'Mic input could NOT be opened: {e}')
@@ -749,7 +875,7 @@ class AudioIO:
 
     def _out_cb(self, outdata, frames, t, status):
         np = self.np
-        need = frames // self.ratio
+        need = frames // self.out_ratio
         while len(self.pending) < need:
             pcm = self._pop()
             if pcm is None:
@@ -759,14 +885,14 @@ class AudioIO:
         self.pending = self.pending[need:]
         if len(x) < need:
             x = np.concatenate([x, np.zeros(need - len(x), dtype=np.int16)])
-        if self.nr.active():                          # spectral-subtraction NR (8 kHz)
+        if self.nr.active():                          # spectral-subtraction NR (at RX rate)
             x = self.nr.process(x)
-        if self.ratio > 1:
-            # Upsample 8 k -> dev rate. Anchor the interpolation to the previous
+        if self.out_ratio > 1:
+            # Upsample RX rate -> dev rate. Anchor the interpolation to the previous
             # block's last sample so there is no discontinuity at the block
             # boundary (that seam, repeated every block, is what crackles).
             src = np.concatenate([np.array([self._last_sample], dtype=np.int16), x])
-            xs = (np.arange(frames) + 1) / self.ratio
+            xs = (np.arange(frames) + 1) / self.out_ratio
             x = np.interp(xs, np.arange(len(src)), src).astype(np.int16)
             self._last_sample = int(src[-1])
         elif len(x):
@@ -789,8 +915,8 @@ class AudioIO:
         if not self.link.ptt:
             return
         x = samples
-        if self.ratio > 1:                                  # crude decimation (box average)
-            x = x[:len(x) // self.ratio * self.ratio].reshape(-1, self.ratio).mean(axis=1).astype(np.int16)
+        if self.in_ratio > 1:                               # crude decimation (box average) -> 8 kHz
+            x = x[:len(x) // self.in_ratio * self.in_ratio].reshape(-1, self.in_ratio).mean(axis=1).astype(np.int16)
         self.mic_acc = np.concatenate([self.mic_acc, x])
         while len(self.mic_acc) >= FRAME:
             self.link.push_mic(self.mic_acc[:FRAME].astype('<i2').tobytes())
