@@ -33,10 +33,16 @@ import re
 import sys
 import time
 import json
+import socket
 import threading
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from rrclink import RrcLink, FRAME  # noqa: E402
+
+try:
+    import vailkeyer                                   # MIDI / Vail keyer (optional)
+except Exception:
+    vailkeyer = None
 try:
     from rrclink import AudioIO
 except Exception:
@@ -51,7 +57,7 @@ from PyQt6.QtWidgets import (                                      # noqa: E402
 
 # Single source of truth for the app version. The window title shows it, the
 # Server tab shows it, and the build scripts read it from here (see build/).
-__version__ = '0.5.0'
+__version__ = '0.9.1'
 
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
@@ -172,7 +178,7 @@ class K3Radio(QObject):
     # last AF level and keyer speed instead (see on_state).
     INITIAL = ('FA;', 'FB;', 'MD;', 'MD$;', 'BW;', 'BW$;', 'RT;', 'XT;', 'RO;', 'FT;',
                'RG;', 'PC;', 'MG;', 'TM;', 'BN;', 'PS;', 'TQ;',
-               'GT;', 'IS;', 'CW;', 'ML;', 'CP;', 'ES;', 'AP;', 'AN;', 'IF;')
+               'GT;', 'IS;', 'CW;', 'ML;', 'CP;', 'ES;', 'AP;', 'AN;', 'NB;', 'IF;')
 
     # Pure-mnemonic commands (no data) that still DON'T get a reply from the K3.
     NO_REPLY = {'TX', 'RX', 'UP', 'DN', 'RC', 'RU', 'RD'}
@@ -338,6 +344,22 @@ class K3Radio(QObject):
                 pass
         threading.Thread(target=worker, daemon=True).start()
 
+    def cw_key(self, down):
+        """Forward a real-time key edge to the radio over RemoteRig channel 05.
+        Used by the paddle/MIDI/Vail keyer and the Test Key, as opposed to
+        send_cw() which types text through the K3's own KY keyer."""
+        if self.link and self.connected:
+            self.link.cw_key(down)
+
+    def set_cw_wpm(self, wpm):
+        """Tell the keying channel the current speed; it rides in the channel-05
+        keying fields (wpm + dit-ms) the radio uses to reproduce timing."""
+        if self.link:
+            try:
+                self.link.cw_wpm = max(5, min(99, int(wpm)))
+            except (ValueError, TypeError):
+                pass
+
     def close(self):
         if self.link:
             try:
@@ -350,6 +372,10 @@ class K3Radio(QObject):
 
 # ---- main window ------------------------------------------------------------
 class K3Panel(QWidget):
+    nr_status_sig = pyqtSignal(str)                 # NR calibration status (worker->GUI)
+    nr_enabled_sig = pyqtSignal(bool)              # reflect NR enable in the checkbox
+    nr_busy_sig = pyqtSignal(bool)                 # Calibrate button enabled (worker->GUI)
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f'K3 Remote (RemoteRig) v{__version__}')
@@ -358,6 +384,10 @@ class K3Panel(QWidget):
         self.audio = None
         self.bridge = None                         # CAT bridge (WSJT-X/FreeDV/loggers)
         self.cw_macros = None                      # CW macros pop-out window
+        self.keyer = None                          # MIDI/Vail keyer (vailkeyer.MidiKeyer)
+        self._saved_ml = None                      # K3 monitor level saved while muted
+        self._shutting_down = False                # app close vs. CW-window close
+        self._cur_mode_class = None                # 'cw'/'ssb'/'data'/'amfm' for keying
         try:
             self._cw_wpm = int(self.settings.value('cw_wpm', 26))   # keyer speed, persisted
         except (ValueError, TypeError):
@@ -443,10 +473,60 @@ class K3Panel(QWidget):
         lay.addWidget(self._vfo_group())
         lay.addWidget(self._mode_band_group())
         lay.addWidget(self._meter_gain_group())
+        lay.addWidget(self._noise_group())
         lay.addWidget(self._tx_group())
         lay.addWidget(self._cw_group())
         lay.addStretch(1)
         return w
+
+    def _noise_group(self):
+        g = QGroupBox('Noise')
+        grid = QGridLayout(g)
+        # SSNR enable at the left, noise blanker just to its right.
+        self.nr_chk = QCheckBox('SSNR'); self.nr_chk.toggled.connect(self._on_nr_toggle)
+        self.nr_chk.setToolTip('Spectral-subtraction noise reduction (all modes).')
+        grid.addWidget(self.nr_chk, 0, 0)
+        self.nb_btn = QPushButton('NB'); self.nb_btn.setCheckable(True); self.nb_btn.setFixedWidth(50)
+        self.nb_btn.setToolTip('Radio noise blanker on/off (NB). Its level is set at the '
+                               'radio (NL).')
+        self.nb_btn.clicked.connect(lambda on: self.radio.send(f'NB{1 if on else 0};'))
+        grid.addWidget(self.nb_btn, 0, 1)
+        # Level label immediately left of its pull-down.
+        grid.addWidget(QLabel('Level'), 0, 2, Qt.AlignmentFlag.AlignRight)
+        self.nr_level = QComboBox()
+        for i in range(1, 21):
+            self.nr_level.addItem(str(i), i)
+        self.nr_level.setToolTip('1–20. Gentle at the low end: SSB ~1–3, CW ~4–8, 20 extreme.')
+        self.nr_level.setCurrentText(str(int(self.settings.value('nr_level', 4) or 8)))
+        self.nr_level.activated.connect(lambda _=0: self._on_nr_level())
+        grid.addWidget(self.nr_level, 0, 3)
+        # Offset label immediately left of its pull-down.
+        grid.addWidget(QLabel('Offset'), 0, 4, Qt.AlignmentFlag.AlignRight)
+        self.nr_offset = QComboBox()
+        for hz in (1000, 1250, 1350, 1450, 1550, 1650, 1750, 2000):
+            self.nr_offset.addItem(f'+{hz / 1000:.2f} kHz', hz)
+        for hz in (1000, 1250, 1350, 1450, 1550, 1650, 1750, 2000):
+            self.nr_offset.addItem(f'−{hz / 1000:.2f} kHz', -hz)
+        self.nr_offset.setToolTip('QSY offset for noise calibration. Odd values (1.25–1.75 kHz) '
+                                  'are less likely to land on a signal.')
+        saved = int(self.settings.value('nr_offset_hz', 1250) or 1250)
+        i = self.nr_offset.findData(saved)
+        self.nr_offset.setCurrentIndex(i if i >= 0 else self.nr_offset.findData(1250))
+        self.nr_offset.activated.connect(
+            lambda _=0: self.settings.setValue('nr_offset_hz', self.nr_offset.currentData()))
+        grid.addWidget(self.nr_offset, 0, 5)
+        # Calibrate + status on the next row.
+        self.nr_cal_btn = QPushButton('Calibrate')
+        self.nr_cal_btn.setToolTip('Briefly QSY off frequency, sample the band noise, and return.')
+        self.nr_cal_btn.clicked.connect(self._on_nr_calibrate)
+        grid.addWidget(self.nr_cal_btn, 1, 0, 1, 2)
+        self.nr_status = QLabel('Not calibrated.'); self.nr_status.setStyleSheet('color: gray;')
+        self.nr_status.setWordWrap(True)
+        grid.addWidget(self.nr_status, 1, 2, 1, 4)
+        self.nr_status_sig.connect(self.nr_status.setText)
+        self.nr_enabled_sig.connect(self._reflect_nr_enabled)
+        self.nr_busy_sig.connect(self.nr_cal_btn.setEnabled)
+        return g
 
     def _vfo_group(self):
         g = QGroupBox('VFO')
@@ -489,7 +569,7 @@ class K3Panel(QWidget):
         g = QGroupBox('Mode / Band / Filter')
         grid = QGridLayout(g)
         self.mode_box = self._mode_box()
-        self.mode_box.activated.connect(lambda: self._after_change(f'MD{self.mode_box.currentData()};'))
+        self.mode_box.activated.connect(self._on_mode_a_changed)
         self.band_box = QComboBox()
         for name, num in BANDS:
             self.band_box.addItem(name, num)
@@ -553,10 +633,13 @@ class K3Panel(QWidget):
         g = QGroupBox('Transmit')
         grid = QGridLayout(g)
         self.send_mode_btn = QPushButton('PTT'); self.send_mode_btn.setCheckable(True)
-        self.send_mode_btn.setToolTip('Toggle keying mode: PTT (manual) or VOX.')
+        self.send_mode_btn.setToolTip('Voice keying mode: VOX (mic keys TX) or PTT (manual). '
+                                      'Remembered per mode. The mic never keys TX in CW.')
         self.send_mode_btn.setStyleSheet('background-color: gold; font-weight: bold;')
         self.send_mode_btn.toggled.connect(self._on_send_mode)
         self.ptt_btn = QPushButton('PTT'); self.ptt_btn.setCheckable(True)
+        self.ptt_btn.setToolTip('Manual transmit (voice PTT mode only). Click to key, '
+                                'click again to unkey.')
         self.ptt_btn.clicked.connect(self._on_ptt)
         self.tune_btn = QPushButton('Carrier'); self.tune_btn.setCheckable(True)
         self.tune_btn.setToolTip('Key a carrier (SWH16). Click again to stop.')
@@ -603,9 +686,16 @@ class K3Panel(QWidget):
     def _open_cw_macros(self):
         if self.cw_macros is None:
             self.cw_macros = CWMacros(self)
+            geom = self.settings.value('cw_geom')
+            if geom is not None:
+                self.cw_macros.restoreGeometry(geom)       # saved size + position
+            else:
+                fg = self.frameGeometry()                  # place adjacent to main
+                self.cw_macros.move(fg.right() + 8, fg.top())
         self.cw_macros.show()
         self.cw_macros.raise_()
         self.cw_macros.activateWindow()
+        self.settings.setValue('cw_open', 'true'); self.settings.sync()
 
     # ---------- Receive tab ----------
     def _receive_tab(self):
@@ -654,6 +744,78 @@ class K3Panel(QWidget):
         lay.addWidget(st)
         lay.addStretch(1)
         return w
+
+    # ---------- noise reduction ----------
+    def _nr(self):
+        return self.audio.nr if self.audio else None
+
+    def _reflect_nr_enabled(self, on):
+        self.nr_chk.blockSignals(True); self.nr_chk.setChecked(on); self.nr_chk.blockSignals(False)
+
+    def _on_nr_toggle(self, on):
+        nr = self._nr()
+        if nr is None:
+            self.nr_status.setText('Connect first — NR runs on the received audio.')
+            self._reflect_nr_enabled(False)
+            return
+        if on and not nr.calibrated:
+            self.nr_status.setText('Calibrate first to build the noise profile.')
+        nr.set_enabled(on)
+
+    @staticmethod
+    def _nr_params(level):
+        # Map the 1–20 user level to (over-subtraction alpha, spectral floor beta).
+        # Low levels are gentle with a high floor (preserves signal, esp. low
+        # voice frequencies on SSB); high levels subtract harder with a low floor.
+        frac = (max(1, min(20, int(level))) - 1) / 19.0        # 0 … 1
+        alpha = 0.8 + frac * 2.2                                # 0.8 … 3.0
+        beta = 0.28 - frac * 0.25                               # 0.28 … 0.03
+        return alpha, beta
+
+    def _on_nr_level(self):
+        v = self.nr_level.currentData()
+        self.settings.setValue('nr_level', v)
+        nr = self._nr()
+        if nr:
+            nr.set_params(*self._nr_params(v))
+
+    def _on_nr_calibrate(self):
+        if self.audio is None or not self.radio.connected:
+            self.nr_status.setText('Connect first.')
+            return
+        self.nr_cal_btn.setEnabled(False)
+        threading.Thread(target=self._nr_calibrate_worker, daemon=True).start()
+
+    def _nr_calibrate_worker(self):
+        nr = self._nr()
+        try:
+            if nr is None:
+                return
+            # Use the LIVE displayed VFO A frequency. radio.params['FA'] only
+            # tracks front-panel changes (AI2 doesn't echo CAT-commanded tunes),
+            # so it goes stale the moment you tune from the panel — returning to
+            # it would land you on the wrong frequency. self.vfoa.hz is what the
+            # display shows and is always current.
+            base = int(self.vfoa.hz)
+            off = self.nr_offset.currentData()     # Hz
+            if not off:
+                off = 1250
+            self.nr_status_sig.emit('Calibrating… QSY off frequency')
+            self.radio.send(f'FA{base + off:011d};')
+            time.sleep(1.2)                      # let off-freq audio arrive (net + jitter)
+            self.nr_status_sig.emit('Calibrating… sampling band noise')
+            nr.start_calibration()
+            time.sleep(1.5)
+            frames = nr.finish_calibration()
+            self.radio.send(f'FA{base:011d};')   # back to center
+            if frames > 0:
+                nr.set_enabled(True)
+                self.nr_enabled_sig.emit(True)
+                self.nr_status_sig.emit(f'Calibrated ({frames} frames). NR on.')
+            else:
+                self.nr_status_sig.emit('Calibration got no audio — check the connection.')
+        finally:
+            self.nr_busy_sig.emit(True)          # re-enable the Calibrate button
 
     # ---------- Transmit tab ----------
     def _transmit_tab(self):
@@ -771,20 +933,6 @@ class K3Panel(QWidget):
         bg.addWidget(lnote, 2, 0, 1, 2)
         lay.addWidget(buf)
 
-        key = QGroupBox('Default keying by mode (VOX when checked, else PTT)')
-        kg = QGridLayout(key)
-        self.vox_cw = QCheckBox('CW'); self.vox_cw.setChecked(True)
-        self.vox_ssb = QCheckBox('SSB')
-        self.vox_data = QCheckBox('Data')
-        self.vox_amfm = QCheckBox('AM/FM')
-        for i, cb in enumerate((self.vox_cw, self.vox_ssb, self.vox_data, self.vox_amfm)):
-            kg.addWidget(cb, 0, i)
-            cb.toggled.connect(lambda _=False: self._apply_keying_for_mode())
-        knote = QLabel('On connect and whenever the mode changes, the PTT/VOX switch '
-                       'on the Radio tab is set from this. You can still flip it manually.')
-        knote.setStyleSheet('color: gray;'); knote.setWordWrap(True)
-        kg.addWidget(knote, 1, 0, 1, 4)
-        lay.addWidget(key)
         lay.addStretch(1)
         return w
 
@@ -799,11 +947,27 @@ class K3Panel(QWidget):
         self.npty_spin.setToolTip('Virtual serial ports to create (one per external program).')
         self.tcp_btn = QPushButton('Also listen on TCP'); self.tcp_btn.setCheckable(True)
         self.tcp_port = QSpinBox(); self.tcp_port.setRange(1024, 65535); self.tcp_port.setValue(7373)
+        self.tcp_bind = QComboBox()
+        self.tcp_bind.addItem('Localhost only (127.0.0.1)', '127.0.0.1')
+        self.tcp_bind.addItem('All interfaces — LAN / Tailscale (0.0.0.0)', '0.0.0.0')
+        self.tcp_bind.setToolTip('Localhost = only this computer can connect. All interfaces '
+                                 '= other machines on your LAN or Tailscale can connect too. '
+                                 'The bridge is unauthenticated, so use "all interfaces" only '
+                                 'on a trusted network (e.g. Tailscale).')
+        self.serial_edit = QLineEdit()
+        self.serial_edit.setPlaceholderText('e.g. COM11 (comma-separated)')
+        self.serial_edit.setToolTip('Open these serial/COM ports and bridge CAT on them — the '
+                                    'Windows path to a COM port. Install com0com, make a pair '
+                                    '(e.g. COM10↔COM11), put COM11 here and point WSJT-X at COM10. '
+                                    '(Needs pyserial.)')
         self.bridge_btn = QPushButton('Start bridge'); self.bridge_btn.setCheckable(True)
         self.bridge_btn.toggled.connect(self._toggle_bridge)
         g.addWidget(QLabel('Virtual serial ports'), 0, 0); g.addWidget(self.npty_spin, 0, 1)
+        g.addWidget(QLabel('(macOS/Linux only)'), 0, 2)
         g.addWidget(self.tcp_btn, 1, 0); g.addWidget(self.tcp_port, 1, 1)
-        g.addWidget(self.bridge_btn, 2, 0, 1, 2)
+        g.addWidget(QLabel('TCP reachable from'), 2, 0); g.addWidget(self.tcp_bind, 2, 1, 1, 2)
+        g.addWidget(QLabel('Serial / COM ports'), 3, 0); g.addWidget(self.serial_edit, 3, 1, 1, 2)
+        g.addWidget(self.bridge_btn, 4, 0, 1, 3)
         lay.addWidget(cfg)
 
         pg = QGroupBox('Endpoints (point your program here)')
@@ -819,17 +983,50 @@ class K3Panel(QWidget):
             'In WSJT-X / FreeDV: Rig = "Elecraft K3/K3S", Serial Port = a path '
             'above, PTT = CAT. In your logger: same K3 serial port (use a second '
             'port so both run at once).\n\n'
+            'Windows: the virtual serial ports above are macOS/Linux only (they use '
+            'Unix PTYs). On Windows, install com0com, create a pair (e.g. COM10 and '
+            'COM11), put COM11 in "Serial / COM ports" here, and set WSJT-X to COM10.\n\n'
             'Audio for digital modes: on the Audio tab pick your virtual sound '
             'devices — set Output to the cable WSJT-X listens on (RX), and Input '
             'to the cable WSJT-X transmits on (TX). You need two loopback devices '
             '(e.g. two BlackHole / Loopback cables). The radio keys automatically '
             'when the program sends CAT TX.\n\n'
             'The panel keeps its meters live while the bridge runs — the CAT '
-            'arbiter gives each program only the replies to its own commands.')
+            'arbiter gives each program only the replies to its own commands.\n\n'
+            'To use a program on another computer (LAN or Tailscale): enable TCP, '
+            'set "TCP reachable from" to All interfaces, start the bridge, and point '
+            'that program at one of the IP:port endpoints shown above. (The bridge is '
+            'unauthenticated — only do this on a trusted network such as Tailscale.)')
         howto.setWordWrap(True); howto.setStyleSheet('color: gray;')
         lay.addWidget(howto)
         lay.addStretch(1)
         return w
+
+    @staticmethod
+    def _local_ipv4s():
+        """Best-effort list of this machine's non-loopback IPv4 addresses, so a
+        bridge bound to 0.0.0.0 can show where to point clients (LAN + Tailscale)."""
+        ips = []
+        try:                                   # ifconfig catches LAN + utun (Tailscale)
+            import subprocess
+            out = subprocess.check_output(['ifconfig'], text=True, timeout=2,
+                                          stderr=subprocess.DEVNULL)
+            for ip in re.findall(r'inet (\d+\.\d+\.\d+\.\d+)', out):
+                if not ip.startswith('127.') and ip not in ips:
+                    ips.append(ip)
+        except Exception:
+            pass
+        if not ips:                            # fallback: primary outbound address
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                s.connect(('8.8.8.8', 80)); ip = s.getsockname()[0]; s.close()
+                if not ip.startswith('127.'):
+                    ips.append(ip)
+            except Exception:
+                pass
+        # Tailscale addresses (100.64/10) first — most useful for remote stations
+        ips.sort(key=lambda a: (not a.startswith('100.'), a))
+        return ips
 
     def _toggle_bridge(self, on):
         if on:
@@ -842,7 +1039,17 @@ class K3Panel(QWidget):
             self.bridge = CatBridge(self.radio.send, self.radio.set_ptt,
                                     log=lambda m: self.status.setText(str(m)))
             port = self.tcp_port.value() if self.tcp_btn.isChecked() else None
-            paths = self.bridge.start(n_ptys=self.npty_spin.value(), tcp_port=port)
+            bind = self.tcp_bind.currentData() or '127.0.0.1'
+            serials = [p.strip() for p in self.serial_edit.text().split(',') if p.strip()]
+            try:
+                paths = self.bridge.start(n_ptys=self.npty_spin.value(), tcp_port=port,
+                                          bind_host=bind, serial_ports=serials)
+            except TypeError:
+                paths = self.bridge.start(n_ptys=self.npty_spin.value(), tcp_port=port)
+            # listening on all interfaces: show the actual IPs to point clients at
+            if port and bind == '0.0.0.0':
+                ips = self._local_ipv4s()
+                paths = paths + [f'  → reach it at {ip}:{port}' for ip in ips]
             self.radio.on_client_reply = self.bridge.deliver     # route per-client
             self.bridge_paths.setText('\n'.join(paths) if paths else '(no ports created)')
             self.bridge_btn.setText('Stop bridge')
@@ -872,6 +1079,22 @@ class K3Panel(QWidget):
         grid.addWidget(QLabel('Start port'), 1, 0); grid.addWidget(self.port_edit, 1, 1)
         grid.addWidget(QLabel('(uses this port and the next two)'), 1, 2)
         grid.addWidget(QLabel('Password'), 2, 0); grid.addWidget(self.pw_edit, 2, 1); grid.addWidget(self.show_pw, 2, 2)
+
+        prow = QHBoxLayout()
+        prow.addWidget(QLabel('Profile'))
+        self.profile_combo = QComboBox(); self.profile_combo.setEditable(True)
+        self.profile_combo.setMinimumWidth(150)
+        self.profile_combo.setToolTip('Saved radio connections. Pick one to load it, or type '
+                                      'a new name and click Save.')
+        self.profile_combo.activated.connect(lambda _=0: self._on_profile_selected())
+        prow.addWidget(self.profile_combo, 1)
+        save_btn = QPushButton('Save'); save_btn.setFixedWidth(58)
+        save_btn.setToolTip('Save the fields below under this profile name.')
+        save_btn.clicked.connect(self._save_profile)
+        del_btn = QPushButton('Delete'); del_btn.setFixedWidth(62)
+        del_btn.clicked.connect(self._delete_profile)
+        prow.addWidget(save_btn); prow.addWidget(del_btn)
+        grid.addLayout(prow, 3, 0, 1, 3)
         lay.addWidget(box)
 
         row = QHBoxLayout()
@@ -888,6 +1111,64 @@ class K3Panel(QWidget):
         lay.addWidget(ver)
         return w
 
+    # ---------- connection profiles ----------
+    def _load_profiles(self):
+        raw = self.settings.value('profiles', '')
+        if raw:
+            try:
+                d = json.loads(raw)
+                if isinstance(d, dict):
+                    return {str(k): v for k, v in d.items()}
+            except Exception:
+                pass
+        return {}
+
+    def _store_profiles(self, d):
+        self.settings.setValue('profiles', json.dumps(d)); self.settings.sync()
+
+    def _refresh_profile_combo(self, select=None):
+        self.profile_combo.blockSignals(True)
+        self.profile_combo.clear()
+        self.profile_combo.addItems(sorted(self._load_profiles(), key=str.lower))
+        if select is not None:
+            i = self.profile_combo.findText(select)
+            self.profile_combo.setCurrentIndex(i) if i >= 0 else self.profile_combo.setEditText(select)
+        self.profile_combo.blockSignals(False)
+
+    def _on_profile_selected(self):
+        prof = self._load_profiles().get(self.profile_combo.currentText().strip())
+        if not prof:
+            return
+        self.ip_edit.setText(prof.get('ip', ''))
+        self.port_edit.setText(str(prof.get('port', '45025')))
+        self.pw_edit.setText(prof.get('pw', ''))
+        self.settings.setValue('profile_current', self.profile_combo.currentText().strip())
+        self.settings.sync()
+
+    def _save_profile(self):
+        name = self.profile_combo.currentText().strip()
+        if not name:
+            self.status.setText('Type a profile name first, then Save.')
+            return
+        d = self._load_profiles()
+        d[name] = {'ip': self.ip_edit.text().strip(),
+                   'port': self.port_edit.text().strip() or '45025',
+                   'pw': self.pw_edit.text()}
+        self._store_profiles(d)
+        self.settings.setValue('profile_current', name); self.settings.sync()
+        self._refresh_profile_combo(select=name)
+        self.status.setText(f'Saved profile “{name}”.')
+
+    def _delete_profile(self):
+        name = self.profile_combo.currentText().strip()
+        d = self._load_profiles()
+        if name in d:
+            del d[name]
+            self._store_profiles(d)
+            self._refresh_profile_combo()
+            self._on_profile_selected()
+            self.status.setText(f'Deleted profile “{name}”.')
+
     # ---------- settings persistence ----------
     def _restore_settings(self):
         s = self.settings
@@ -899,11 +1180,20 @@ class K3Panel(QWidget):
         self.ip_edit.setText(s.value('ip', ip or ''))
         self.port_edit.setText(str(s.value('port', port) or '45025'))
         self.pw_edit.setText(s.value('pw', ''))
+        # connection profiles: load the list, select the last-used, and migrate
+        # any pre-profiles single connection into a "Default" profile.
+        profs = self._load_profiles()
+        if not profs and self.ip_edit.text().strip():
+            self.profile_combo.setEditText('Default'); self._save_profile()
+            profs = self._load_profiles()
+        self._refresh_profile_combo()
+        cur = s.value('profile_current', '')
+        if cur in profs:
+            i = self.profile_combo.findText(cur)
+            if i >= 0:
+                self.profile_combo.setCurrentIndex(i)
+            self._on_profile_selected()
         # keying default per mode (CW -> VOX, SSB -> PTT, ...)
-        self.vox_cw.setChecked(s.value('vox_cw', 'true') in (True, 'true'))
-        self.vox_ssb.setChecked(s.value('vox_ssb', 'false') in (True, 'true'))
-        self.vox_data.setChecked(s.value('vox_data', 'false') in (True, 'true'))
-        self.vox_amfm.setChecked(s.value('vox_amfm', 'false') in (True, 'true'))
         # audio
         self.af.setValue(int(s.value('af', 180)))                 # restore last AF level
         self._restore_combo(self.out_combo, s.value('out_device', -1))
@@ -916,6 +1206,11 @@ class K3Panel(QWidget):
         self.npty_spin.setValue(int(s.value('bridge_ptys', 2)))
         self.tcp_btn.setChecked(s.value('bridge_tcp', 'false') in (True, 'true'))
         self.tcp_port.setValue(int(s.value('bridge_port', 7373)))
+        bind = s.value('bridge_bind', '127.0.0.1')
+        i = self.tcp_bind.findData(bind)
+        if i >= 0:
+            self.tcp_bind.setCurrentIndex(i)
+        self.serial_edit.setText(s.value('bridge_serials', '') or '')
         self.vox_thresh.setValue(int(s.value('vox_thresh', 20)))
         self.vox_hang.setValue(int(s.value('vox_hang', 600)))
         self.swmic.setValue(int(s.value('sw_mic', 100)))
@@ -939,10 +1234,6 @@ class K3Panel(QWidget):
         s.setValue('pw', self.pw_edit.text())
         s.setValue('atu_inline', self._atu_inline)
         s.setValue('cw_wpm', self._cw_wpm)
-        s.setValue('vox_cw', self.vox_cw.isChecked())
-        s.setValue('vox_ssb', self.vox_ssb.isChecked())
-        s.setValue('vox_data', self.vox_data.isChecked())
-        s.setValue('vox_amfm', self.vox_amfm.isChecked())
         s.setValue('af', self.af.value())
         od = self.out_combo.currentData(); idv = self.in_combo.currentData()
         s.setValue('out_device', od if od is not None else -1)
@@ -954,6 +1245,8 @@ class K3Panel(QWidget):
         s.setValue('bridge_ptys', self.npty_spin.value())
         s.setValue('bridge_tcp', self.tcp_btn.isChecked())
         s.setValue('bridge_port', self.tcp_port.value())
+        s.setValue('bridge_bind', self.tcp_bind.currentData())
+        s.setValue('bridge_serials', self.serial_edit.text())
         s.setValue('vox_thresh', self.vox_thresh.value())
         s.setValue('vox_hang', self.vox_hang.value())
         s.setValue('sw_mic', self.swmic.value())
@@ -976,43 +1269,98 @@ class K3Panel(QWidget):
         self.radio.send(cmd)
         QTimer.singleShot(400, lambda: [self.radio.send(q) for q in ('FA;', 'FB;', 'MD;', 'BW;')])
 
+    @staticmethod
+    def _mode_class(code):
+        return {3: 'cw', 7: 'cw', 1: 'ssb', 2: 'ssb',
+                6: 'data', 9: 'data', 4: 'amfm', 5: 'amfm'}.get(code)
+
+    def _keying_class(self):
+        """Keying class from the LIVE displayed VFO A mode — always current, so
+        the mic can never key in CW even if the mode changed a moment ago."""
+        try:
+            return self._mode_class(int(self.mode_box.currentData()))
+        except (TypeError, ValueError):
+            return None
+
+    def _drop_tx(self):
+        """Unconditionally take the radio out of transmit and clear both keying
+        paths, so VOX and manual PTT can never be left fighting or stuck on."""
+        self._vox_keyed = False
+        if self.ptt_btn.isChecked():
+            self.ptt_btn.blockSignals(True); self.ptt_btn.setChecked(False); self.ptt_btn.blockSignals(False)
+        self.radio.set_ptt(False)
+        if self.radio.connected:
+            self.radio.send('RX;')             # force receive even if PTT tracking desynced
+        self._update_vfo_highlight()
+
     def _on_send_mode(self, vox):
+        # User flipped VOX/PTT: remember the choice for the current mode.
+        cls = getattr(self, '_cur_mode_class', None)
+        if cls:
+            self.settings.setValue(f'key_{cls}', 'vox' if vox else 'ptt'); self.settings.sync()
+        self._drop_tx()
+        self._update_send_mode_ui(vox)
+
+    def _update_send_mode_ui(self, vox):
         self.send_mode_btn.setText('VOX' if vox else 'PTT')
         self.send_mode_btn.setStyleSheet(
             'background-color: %s; font-weight: bold;' % ('limegreen' if vox else 'gold'))
-        self.ptt_btn.setEnabled(not vox)
-        if not vox and self._vox_keyed:            # leaving VOX while keyed: drop TX
-            self._vox_keyed = False
-            self.radio.set_ptt(False)
-            self._update_vfo_highlight()
+        # Manual PTT is available whenever PTT (not VOX) is selected — including CW,
+        # where PTT is how you make RF: with the radio's VOX off, keying alone gives
+        # only sidetone/ALC, and holding PTT is what puts RF out.
+        self.ptt_btn.setEnabled((not vox) and self.radio.connected)
+        # Drive the K3's own VOX (VX). In CW, VOX = "hit-the-key transmit"; with it
+        # off you need PTT for RF. Voice VOX is handled locally (software VOX asserts
+        # PTT), so the radio's VOX is left off except for CW+VOX.
+        if self.radio.connected:
+            cw = (self._keying_class() == 'cw')
+            self.radio.send('VX1;' if (vox and cw) else 'VX0;')
+
+    def _on_mode_a_changed(self):
+        # Changing mode from the app is a CAT set, which AI2 does NOT echo, so
+        # update the keying class right away rather than waiting for the re-query.
+        code = self.mode_box.currentData()
+        self.radio.params['MD'] = str(code)
+        self._apply_keying_for_mode()
+        self._after_change(f'MD{code};')
 
     def _apply_keying_for_mode(self):
-        """Set the PTT/VOX switch from the per-mode defaults (Audio tab)."""
+        """On connect / mode change, set the VOX/PTT switch from this mode's saved
+        preference. CW defaults to VOX (break-in; no mic keying), voice to PTT."""
         md = self.radio.param('MD')
         if not md or not md[:1].isdigit():
             return
-        code = int(md[:1])
-        if code in (3, 7):          # CW, CW-R
-            want = self.vox_cw.isChecked()
-        elif code in (1, 2):        # LSB, USB
-            want = self.vox_ssb.isChecked()
-        elif code in (6, 9):        # DATA, DATA-R
-            want = self.vox_data.isChecked()
-        elif code in (4, 5):        # FM, AM
-            want = self.vox_amfm.isChecked()
-        else:
+        cls = self._mode_class(int(md[:1]))
+        if cls is None:
             return
-        if self.send_mode_btn.isChecked() != want:
-            self.send_mode_btn.setChecked(want)
+        if cls == self._cur_mode_class:
+            # same mode (e.g. the confirming re-query): refresh the UI only, and
+            # do NOT drop transmit — that would cut a burst just started.
+            self._update_send_mode_ui(self.send_mode_btn.isChecked())
+            return
+        self._cur_mode_class = cls
+        pref = self.settings.value(f'key_{cls}', 'vox' if cls == 'cw' else 'ptt')
+        vox = (pref == 'vox')
+        self._drop_tx()                            # mode changed: start from RX
+        self.send_mode_btn.blockSignals(True)
+        self.send_mode_btn.setChecked(vox)
+        self.send_mode_btn.blockSignals(False)
+        self._update_send_mode_ui(vox)
 
     def _vox_tick(self):
-        """Fast poll: update the mic meter, and in VOX mode key/unkey the radio
-        from the computer mic level with a hang time."""
+        """Fast poll: update the mic meter, and — only in a voice mode with VOX
+        selected — key/unkey the radio from the computer mic level with a hang
+        time. The mic NEVER keys the radio in CW (keying is via the paddle)."""
         link = self.radio.link
         lvl = getattr(link, 'mic_level', 0) if link else 0
         if hasattr(self, 'miclevel'):
             self.miclevel.setValue(lvl)
-        if not (self.radio.connected and link and self.send_mode_btn.isChecked()):
+        voice = self._keying_class() in ('ssb', 'data', 'amfm')
+        if not (self.radio.connected and link and self.send_mode_btn.isChecked() and voice):
+            if self._vox_keyed:                    # conditions gone: drop any VOX TX
+                self._vox_keyed = False
+                self.radio.set_ptt(False)
+                self._update_vfo_highlight()
             return
         now = time.monotonic()
         if lvl >= self.vox_thresh.value():
@@ -1239,6 +1587,11 @@ class K3Panel(QWidget):
                 self.status.setText('Audio on — update rrclink.py for latency control.')
             self.audio.play_gain = self.vol.value() / 100.0
             self.audio.muted = self.mute_btn.isChecked()
+            # fresh audio stream = fresh (un-calibrated) NR; sync the UI
+            if hasattr(self, 'nr_chk') and hasattr(self.audio, 'nr'):
+                self.audio.nr.set_params(*self._nr_params(self.nr_level.currentData()))
+                self._reflect_nr_enabled(False)
+                self.nr_status.setText('Not calibrated.')
         except Exception as e:
             self.status.setText(f'Audio disabled: {e}')
             self.audio = None
@@ -1295,9 +1648,16 @@ class K3Panel(QWidget):
                 self.radio.link.mic_gain = self.swmic.value() / 100.0
             self.radio.send(f'AG{self.af.value():03d};')   # restore last AF level
             self.radio.send(f'KS{self._cw_wpm:03d};')      # restore last keyer speed
+            self.radio.set_cw_wpm(self._cw_wpm)            # seed the channel-05 keying speed
+            # re-apply the sidetone mute if a keyer is active and it is wanted
+            if (self.keyer is not None and self.cw_macros is not None
+                    and self.cw_macros.mute_remote.isChecked()):
+                self._saved_ml = None
+                self.cw_macros._mute_remote()
         elif state in ('closed', 'error'):
             self._set_connect_text('Connect'); self._set_led('grey')
             self.status.setText(f'{state}: {info}' if info else state.title())
+            self._saved_ml = None                          # radio gone; re-mute on reconnect
 
     def on_param(self, base, val):
         if base == 'FA':
@@ -1349,7 +1709,10 @@ class K3Panel(QWidget):
             elif v.isdigit():
                 self.is_spin.blockSignals(True); self.is_spin.setValue(int(v)); self.is_spin.blockSignals(False)
         elif base == 'CW' and val.strip().isdigit():
-            self.cwpitch_lbl.setText(f'{int(val.strip()) * 10} Hz')
+            pitch = int(val.strip()) * 10
+            self.cwpitch_lbl.setText(f'{pitch} Hz')
+            if self.keyer is not None:              # keep the Vail adapter's sidetone
+                self.keyer.set_pitch(pitch)         # pitch in step with this radio
         elif base == 'ML' and val.isdigit():
             self.ml.blockSignals(True); self.ml.setValue(int(val)); self.ml.blockSignals(False)
             self.ml_lbl.setText(str(int(val)))
@@ -1362,6 +1725,10 @@ class K3Panel(QWidget):
             self._ant = int(val.strip())
             self._set_ant_display()
             self.settings.setValue('ant', self._ant)
+        elif base == 'NB' and val.strip():
+            self.nb_btn.blockSignals(True)
+            self.nb_btn.setChecked(val.strip()[0] == '1')
+            self.nb_btn.blockSignals(False)
         elif base == 'CP' and val.isdigit():
             self.cmp.blockSignals(True); self.cmp.setValue(int(val)); self.cmp.blockSignals(False)
             self.cmp_lbl.setText(str(int(val)))
@@ -1454,13 +1821,18 @@ class K3Panel(QWidget):
                 self.radio.send('TM0;'); self._m_state = 'PWR'; self._m_settle = 3; self._m_dwell = 12
 
     def closeEvent(self, ev):
+        self._shutting_down = True                 # keep cw_open as-is through shutdown
         self._save_settings()
+        self.settings.setValue('win_geom', self.saveGeometry())
+        self.settings.sync()
         if self.bridge:
             self.bridge.stop()
         if self.audio:
             self.audio.close()
+        if self.keyer is not None:
+            self.keyer.close()
         if self.cw_macros is not None:
-            self.cw_macros.close()
+            self.cw_macros.close()                 # saves its geometry (see CWMacros)
         self.radio.close()
         ev.accept()
 
@@ -1476,7 +1848,8 @@ class CWMacros(QWidget):
     TAGS = ('MYCALL', 'CALL', 'RST', 'CNTR', 'INCR', 'DECR', 'CLRLOG',
             'KN', 'AR', 'BT', 'AS', 'SK', 'VE')
     PROSIGNS = {'KN': '(', 'AR': '+', 'BT': '=', 'AS': '%', 'SK': '*', 'VE': '!'}
-    WPM_PRESETS = ['15', '18', '20', '22', '24', '26', '28', '30', '32', '35', '40']
+    # Every integer WPM — CW speed matching when answering a station is exacting.
+    WPM_PRESETS = [str(w) for w in range(10, 51)]
     DEFAULTS = [
         ('CQ',   'CQ CQ CQ DE <MYCALL> <MYCALL> K'),
         ('QRZ',  'QRZ DE <MYCALL>'),
@@ -1539,6 +1912,16 @@ class CWMacros(QWidget):
         self.tabs.addTab(self._edit_tab(), 'Edit')
         self.tabs.addTab(self._settings_tab(), 'Settings')
         outer.addWidget(self.tabs)
+
+    def closeEvent(self, ev):
+        # Remember size/position, and whether the window was open — unless the
+        # whole app is shutting down, in which case leave cw_open set so it
+        # reopens next launch.
+        self.s.setValue('cw_geom', self.saveGeometry())
+        if not getattr(self.panel, '_shutting_down', False):
+            self.s.setValue('cw_open', 'false')
+        self.s.sync()
+        ev.accept()
 
     def _main_tab(self):
         w = QWidget(); lay = QVBoxLayout(w)
@@ -1651,15 +2034,232 @@ class CWMacros(QWidget):
 
         kg = QGroupBox('Keying device')
         kgl = QGridLayout(kg)
-        self.keydev = QComboBox(); self.keydev.addItem('None (macros / keyboard)')
-        self.keydev.setEnabled(False)
-        kgl.addWidget(self.keydev, 0, 0)
-        knote = QLabel('MIDI / Vail / serial paddle input is planned for a later version.')
-        knote.setStyleSheet('color: gray;'); knote.setWordWrap(True)
-        kgl.addWidget(knote, 1, 0)
+        r = 0
+        kgl.addWidget(QLabel('Device'), r, 0)
+        self.keydev_type = QComboBox()
+        self.keydev_type.addItems(['None', 'Vail Audio Adapter', 'Vail Adapter',
+                                   'Generic MIDI'])
+        self.keydev_type.setCurrentText(self.s.value('keydev_type', 'None') or 'None')
+        self.keydev_type.activated.connect(lambda _=0: self._apply_keyer())
+        kgl.addWidget(self.keydev_type, r, 1)
+        self.keydev_refresh = QPushButton('↻'); self.keydev_refresh.setFixedWidth(34)
+        self.keydev_refresh.setToolTip('Rescan MIDI ports')
+        self.keydev_refresh.clicked.connect(self._refresh_midi_ports)
+        kgl.addWidget(self.keydev_refresh, r, 2)
+
+        r += 1
+        kgl.addWidget(QLabel('MIDI port'), r, 0)
+        self.keydev_port = QComboBox()
+        self.keydev_port.activated.connect(lambda _=0: self._apply_keyer())
+        kgl.addWidget(self.keydev_port, r, 1, 1, 2)
+
+        r += 1
+        kgl.addWidget(QLabel('Keyer mode'), r, 0)
+        self.keydev_mode = QComboBox()
+        if vailkeyer is not None:
+            self.keydev_mode.addItems(list(vailkeyer.VAIL_KEYER_MODES))
+        self.keydev_mode.setCurrentText(self.s.value('keydev_mode', 'Iambic B') or 'Iambic B')
+        self.keydev_mode.activated.connect(self._on_keyer_mode)
+        kgl.addWidget(self.keydev_mode, r, 1)
+        self.keydev_swap = QCheckBox('Swap paddles')
+        self.keydev_swap.setChecked(self.s.value('keydev_swap', 'false') == 'true')
+        self.keydev_swap.toggled.connect(self._on_keyer_swap)
+        kgl.addWidget(self.keydev_swap, r, 2)
+
+        r += 1
+        kgl.addWidget(QLabel('Adapter sidetone'), r, 0)
+        self.keydev_st = QSlider(Qt.Orientation.Horizontal); self.keydev_st.setRange(0, 100)
+        self.keydev_st.setValue(int(self.s.value('keydev_sidetone', 50) or 50))
+        self.keydev_st.sliderReleased.connect(self._on_keyer_sidetone)
+        kgl.addWidget(self.keydev_st, r, 1)
+        self.mute_remote = QCheckBox('Mute radio monitor')
+        self.mute_remote.setToolTip('Silence the K3\'s own (laggy) sidetone while a keyer '
+                                    'is active, so you hear only the adapter\'s local tone.')
+        self.mute_remote.setChecked(self.s.value('keydev_mute_remote', 'true') == 'true')
+        self.mute_remote.toggled.connect(self._on_mute_remote_toggled)
+        kgl.addWidget(self.mute_remote, r, 2)
+
+        r += 1
+        self.testkey_btn = QPushButton('Test Key (send PARIS)')
+        self.testkey_btn.setToolTip('Sends PARIS as real-time key edges over RemoteRig '
+                                    'channel 05, to verify remote keying. The K3 must be '
+                                    'in CW mode with break-in (QSK) on to transmit it.')
+        self.testkey_btn.clicked.connect(self._on_test_key)
+        kgl.addWidget(self.testkey_btn, r, 0)
+        self.testkey_lbl = QLabel(''); self.testkey_lbl.setStyleSheet('color: gray;')
+        kgl.addWidget(self.testkey_lbl, r, 1, 1, 2)
+
+        r += 1
+        self.keydev_note = QLabel('')
+        self.keydev_note.setStyleSheet('color: gray;'); self.keydev_note.setWordWrap(True)
+        kgl.addWidget(self.keydev_note, r, 0, 1, 3)
         lay.addWidget(kg)
         lay.addStretch(1)
+
+        self._refresh_midi_ports()
+        if (self.s.value('keydev_type', 'None') or 'None') != 'None':
+            self._apply_keyer()
         return w
+
+    # ---------- MIDI / Vail keyer control ----------
+    def _refresh_midi_ports(self):
+        want = self.s.value('keydev_port', '') or ''
+        self.keydev_port.blockSignals(True)
+        self.keydev_port.clear()
+        ports = vailkeyer.list_input_ports() if vailkeyer is not None else []
+        if ports:
+            self.keydev_port.addItems(ports)
+            if want in ports:
+                self.keydev_port.setCurrentText(want)
+        else:
+            self.keydev_port.addItem('(no MIDI ports)')
+        self.keydev_port.blockSignals(False)
+
+    def _keyer_status(self, msg):
+        self.keydev_note.setText(str(msg))
+
+    def _apply_keyer(self):
+        # (Re)open or close the keyer to match the current Device + MIDI port.
+        panel = self.panel
+        typ = self.keydev_type.currentText()
+        self.s.setValue('keydev_type', typ)
+        port = self.keydev_port.currentText()
+        if port and not port.startswith('('):
+            self.s.setValue('keydev_port', port)
+        self.s.sync()
+
+        # tear down any existing keyer first
+        if panel.keyer is not None:
+            panel.keyer.close()
+            panel.keyer = None
+        self._unmute_remote()
+
+        if typ == 'None':
+            self._keyer_status('No keyer — macros / keyboard only.')
+            return
+        if vailkeyer is None or not vailkeyer.HAVE_MIDI:
+            self._keyer_status('MIDI support not installed (pip install python-rtmidi).')
+            return
+        if not port or port.startswith('('):
+            self._keyer_status('Select a MIDI port.')
+            return
+
+        is_vail = typ.startswith('Vail')
+        k = vailkeyer.MidiKeyer(on_key=panel.radio.cw_key, log=self._keyer_status)
+        k.wpm = self.cur_wpm()
+        k.pitch_hz = self._k3_pitch_hz()
+        k.keyer_mode = self.keydev_mode.currentText()
+        k.paddles_reversed = self.keydev_swap.isChecked()
+        k.sidetone_level = self.keydev_st.value() / 100.0
+        if not k.open(port, is_vail=is_vail):
+            panel.keyer = None
+            return
+        panel.keyer = k
+        if typ == 'Vail Adapter' and k.keyer_mode == 'Passthrough':
+            self._keyer_status('Passthrough needs an app-side keyer (not yet available); '
+                               'pick a keyer mode so the adapter keys itself.')
+        if self.mute_remote.isChecked():
+            self._mute_remote()
+
+    def _k3_pitch_hz(self):
+        try:
+            return int(self.panel.radio.params.get('CW', '60').strip()) * 10
+        except (ValueError, AttributeError):
+            return 600
+
+    def _on_keyer_mode(self):
+        mode = self.keydev_mode.currentText()
+        self.s.setValue('keydev_mode', mode); self.s.sync()
+        if self.panel.keyer is not None:
+            self.panel.keyer.set_keyer_mode(mode)
+
+    def _on_keyer_swap(self, on):
+        self.s.setValue('keydev_swap', 'true' if on else 'false'); self.s.sync()
+        if self.panel.keyer is not None:
+            self.panel.keyer.set_paddles_reversed(on)
+
+    def _on_keyer_sidetone(self):
+        v = self.keydev_st.value()
+        self.s.setValue('keydev_sidetone', v); self.s.sync()
+        if self.panel.keyer is not None:
+            self.panel.keyer.set_sidetone_level(v / 100.0)
+
+    def _on_mute_remote_toggled(self, on):
+        self.s.setValue('keydev_mute_remote', 'true' if on else 'false'); self.s.sync()
+        if self.panel.keyer is not None and on:
+            self._mute_remote()
+        elif not on:
+            self._unmute_remote()
+
+    def _mute_remote(self):
+        # Save the K3 monitor level and set it to 0, so only the adapter's local
+        # sidetone is heard. Restored by _unmute_remote.
+        r = self.panel.radio
+        if not r.connected or self.panel._saved_ml is not None:
+            return
+        try:
+            self.panel._saved_ml = int(r.params.get('ML', str(self.ml.value())))
+        except (ValueError, AttributeError):
+            self.panel._saved_ml = self.ml.value()
+        r.send('ML000;')
+
+    def _unmute_remote(self):
+        r = self.panel.radio
+        if self.panel._saved_ml is None:
+            return
+        if r.connected:
+            r.send(f'ML{self.panel._saved_ml:03d};')
+        self.panel._saved_ml = None
+
+    # Morse table for the keying self-test (Test Key).
+    _MORSE = {
+        'A': '.-', 'B': '-...', 'C': '-.-.', 'D': '-..', 'E': '.', 'F': '..-.',
+        'G': '--.', 'H': '....', 'I': '..', 'J': '.---', 'K': '-.-', 'L': '.-..',
+        'M': '--', 'N': '-.', 'O': '---', 'P': '.--.', 'Q': '--.-', 'R': '.-.',
+        'S': '...', 'T': '-', 'U': '..-', 'V': '...-', 'W': '.--', 'X': '-..-',
+        'Y': '-.--', 'Z': '--..', '0': '-----', '1': '.----', '2': '..---',
+        '3': '...--', '4': '....-', '5': '.....', '6': '-....', '7': '--...',
+        '8': '---..', '9': '----.',
+    }
+
+    def _on_test_key(self):
+        r = self.panel.radio
+        if not r.connected:
+            self.testkey_lbl.setText('Not connected.')
+            return
+        wpm = self.cur_wpm()
+        r.send('MD3;')              # ensure CW mode so the keying transmits
+        r.set_cw_wpm(wpm)
+        self.testkey_lbl.setText(f'Keying PARIS @ {wpm} WPM…')
+        threading.Thread(target=self._test_key_worker, args=('PARIS', wpm),
+                         daemon=True).start()
+
+    def _test_key_worker(self, text, wpm):
+        # Send text as real-time channel-05 edges with proper element timing, on
+        # a worker thread. One dit-unit = 1000/wpm ms (the RemoteRig box's own
+        # convention, confirmed from the capture: 66 ms at 15 WPM).
+        unit = 1.0 / max(5, min(99, int(wpm)))
+        r = self.panel.radio
+        try:
+            for ch in text.upper():
+                if ch == ' ':
+                    time.sleep(unit * 7)       # word gap
+                    continue
+                code = self._MORSE.get(ch)
+                if not code:
+                    continue
+                for el in code:
+                    r.cw_key(True)
+                    time.sleep(unit * (3 if el == '-' else 1))
+                    r.cw_key(False)
+                    time.sleep(unit)           # 1-unit gap between elements
+                time.sleep(unit * 2)           # bring the inter-character gap to 3 units
+        except Exception:
+            pass
+        try:
+            self.panel.radio.cw_key(False)     # belt-and-suspenders: leave key up
+        except Exception:
+            pass
 
     def _on_grid_size(self):
         self.rows = self.rows_spin.value(); self.cols = self.cols_spin.value()
@@ -1695,7 +2295,10 @@ class CWMacros(QWidget):
         except ValueError:
             return
         self.panel._cw_wpm = v
-        self.panel.radio.send(f'KS{v:03d};')
+        self.panel.radio.send(f'KS{v:03d};')      # K3's own keyer (for KY text)
+        self.panel.radio.set_cw_wpm(v)            # channel-05 keying fields
+        if self.panel.keyer is not None:          # the Vail adapter's own keyer (CC1)
+            self.panel.keyer.set_wpm(v)
         self.s.setValue('cw_wpm', v); self.s.sync()
 
     def cur_wpm(self):
@@ -1828,8 +2431,16 @@ def main():
     win = K3Panel()
     if not icon.isNull():
         win.setWindowIcon(icon)
-    win.resize(470, 500)
+    geom = win.settings.value('win_geom')
+    if geom is not None:
+        win.restoreGeometry(geom)                   # saved size + position
+    else:
+        win.resize(470, 500)                        # relaxed default
+        scr = app.primaryScreen().availableGeometry()
+        win.move(scr.left(), scr.top())             # upper-left on first run
     win.show()
+    if win.settings.value('cw_open', 'false') == 'true':
+        win._open_cw_macros()                       # reopen if it was open at exit
     sys.exit(app.exec())
 
 

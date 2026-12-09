@@ -143,9 +143,12 @@ jobs:
   # __version__ has no tag yet (auto-tag). Not on manual runs.
   release:
     needs: [check, linux, macos, windows]
+    # always() so a single-platform build failure (e.g. a flaky macOS runner)
+    # does not block publishing the installers that did build.
     if: >-
-      startsWith(github.ref, 'refs/tags/v') ||
-      (github.event_name == 'push' && needs.check.outputs.tag_exists == 'false')
+      always() &&
+      (startsWith(github.ref, 'refs/tags/v') ||
+       (github.event_name == 'push' && needs.check.outputs.tag_exists == 'false'))
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -5,119 +5,175 @@ MAJOR.MINOR.PATCH. The running version is shown in the window title and on the
 Server tab, and is the single source in `k3panel.py` (`__version__`) that the
 build scripts read.
 
+## [0.9.1] - 2026-12-09
+
+Added
+- Serial / COM port bridge — the Windows path to a virtual COM port. The app
+  can now open named serial ports (pyserial) and bridge CAT on them. On Windows,
+  install com0com, make a pair (e.g. COM10↔COM11), put COM11 in "Serial / COM
+  ports" and point WSJT-X at COM10. (The auto-created virtual serial ports use
+  Unix PTYs and are macOS/Linux only — now labelled as such.)
+
+## [0.9.0] - 2026-12-09
+
+Added
+- The CAT bridge's TCP listener can bind to all interfaces (`0.0.0.0`) instead of
+  just localhost, so a program on another computer — over the LAN or Tailscale —
+  can use the radio. New "TCP reachable from" selector; when bound to all
+  interfaces the Endpoints box lists the reachable IP:port addresses (Tailscale
+  100.x first). Unauthenticated, so intended for a trusted network such as
+  Tailscale.
+
+## [0.8.5] - 2026-12-09
+
+Fixed
+- CW VOX/PTT now drives the K3's own VOX (`VX`), which is what the K3/0's VOX
+  button does. CW + VOX sends `VX1;` (hit-the-key transmit — keying makes RF);
+  CW + PTT sends `VX0;` (keying gives only sidetone/ALC) and enables the PTT
+  button so holding it is what puts RF out. Voice VOX stays local (software VOX),
+  so the radio's VOX is left off except for CW+VOX.
+
+## [0.8.4] - 2026-12-09
+
+Fixed
+- CW could be left transmitting on a VOX→PTT switch or mode change: the PTT
+  tracking flag could desync from the radio so a drop didn't always send `RX;`.
+  Dropping transmit now forces `RX;`. The VOX voice-mode gate reads the live
+  displayed mode, so the mic can never key in CW under any timing.
+
+## [0.8.3] - 2026-12-09
+
+Fixed
+- Mode changes made in the app update the VOX/PTT keying class immediately rather
+  than after the delayed re-query, so the wrong mode's keying rules no longer
+  apply for a moment (mic keying in CW, VOX not opening in SSB, greyed PTT).
+
+## [0.8.2] - 2026-12-09
+
+Fixed
+- The Vail adapter's sidetone pitch follows the radio (a CW-pitch change is
+  pushed to the keyer over MIDI).
+- The computer mic can no longer key the radio in CW; software VOX acts only in
+  voice modes.
+
+Changed
+- VOX/PTT reworked: lives only on the Radio tab and is remembered per mode. VOX
+  and manual PTT can't run together or stick on. Removed the Audio-tab per-mode
+  VOX checkboxes (threshold/hang sliders stay).
+
+## [0.8.1] - 2026-12-09
+
+Changed
+- SSNR gentler and more graduated: the 1–20 level now sets both the
+  over-subtraction factor and the spectral floor (low levels preserve signal,
+  esp. low voice frequencies on SSB). Added light gain smoothing to cut musical
+  noise. Default level 4.
+
+## [0.8.0] - 2026-12-08
+
+Added
+- Connection profiles on the Server tab: an editable pull-down of saved radio
+  connections (IP, port, SIP password). The last-used profile is remembered, and
+  an existing connection is migrated into a "Default" profile.
+
+## [0.7.2] - 2026-12-08
+
+Fixed
+- SSNR calibration returned to a stale frequency (signal lost). It now uses the
+  live displayed VFO A value, so it returns exactly where you were.
+
+## [0.7.1] - 2026-12-08
+
+Changed
+- Reverted the compact layout to relaxed spacing. Noise group reordered (SSNR
+  left, NB right); Level and QSY Offset are pull-downs; CW speed is every integer
+  WPM (10–50). Window position/size persistence kept.
+
+## [0.7.0] - 2026-12-08
+
+Added
+- Radio noise blanker (NB) toggle, and spectral NR moved to a compact Noise group
+  on the main tab (applies in all modes). SSNR strength is a 1–20 level; QSY
+  calibration offset is set in Hz (odd offsets to dodge signals).
+- Window size and position are remembered; first run opens upper-left with the CW
+  window beside it, and the CW window reopens if it was open at exit.
+
+## [0.6.0] - 2026-12-08
+
+Added
+- Spectral-subtraction noise reduction on the received audio: a streaming
+  overlap-add STFT that subtracts a measured noise spectrum, with a **Calibrate
+  (QSY for noise)** button that briefly shifts off frequency, samples the band
+  noise, and returns.
+
+## [0.5.3] - 2026-12-08
+
+Fixed
+- Vail keyer speed follows the WPM control live (MIDI CC1), not only at open.
+
+## [0.5.2] - 2026-12-08
+
+Added
+- MIDI / Vail keyer input (`vailkeyer.py`): forwards key edges to the radio over
+  channel 05 and configures a Vail adapter (mode, speed, pitch, paddle swap, and
+  the Vail-Audio sidetone level). Keying-device controls on the CW window's
+  Settings tab. Adds `python-rtmidi`.
+
+## [0.5.1] - 2026-12-08
+
+Added
+- Remote keying, milestone 1: `rrclink.cw_key()` sends the real RemoteRig
+  channel-05 keying format, recovered from a captured session
+  (`[0x05][uint32 LE ms][key][wpm][dit_ms][seq]`). A **Test Key (send PARIS)**
+  button verifies the path end to end.
+
 ## [0.5.0] - 2026-12-07
 
 Added
-- Antenna select button (ANT 1 / ANT 2) on the Radio tab, next to the ATU
-  button. Toggles the K3 antenna via the `AN` command, reads the real state back
-  on connect (`AN;` added to the startup queries), reflects any front-panel
-  change, and saves the selection across restarts. Like the ATU button, it is
-  correctable: right-click to set the shown state without sending a command.
-- Application icon (prominent **K3** with an antenna and radio waves), bundled as
-  `.icns` (macOS), `.ico` (Windows) and `.png` (Linux / dock / tray). The icon is
-  set at runtime for the window and dock/tray and embedded in all three installer
-  builds. Source `assets/k3panel.svg` plus rendered sizes live in `assets/`.
-
-Changed
-- CI: added `timeout-minutes` to the linux/macos/windows build jobs so a hung
-  runner fails fast instead of burning the default 6-hour budget.
+- Antenna select button (ANT 1 / ANT 2) via the `AN` command, read on connect and
+  saved; correctable by right-click like the ATU button.
+- Application icon (K3 + antenna) bundled as `.icns` / `.ico` / `.png`, set at
+  runtime and embedded in all three installers.
+- CI: `timeout-minutes` on the build jobs.
 
 ## [0.4.5] - 2026-12-07
 
 Changed
-- Macro editing moved to its own **Edit** tab (CW / Edit / Settings), modelled on
-  K4-Companion. Each macro is a plain inline Label + CW-text field that saves as
-  you leave it. This removes the modal edit dialog entirely — the deferral in
-  0.4.4 was not enough, because any modal opened from a button context still left
-  buttons greyed/locked on macOS. With no modal anywhere, the lockup cannot
-  happen. Right-clicking a macro button jumps to the Edit tab and focuses that
-  macro; the main-tab "Edit" checkbox is gone.
+- CW macro editing moved to an inline Edit tab (modelled on K4-Companion),
+  removing the modal dialog entirely — which fixes the macro-window lockup on
+  macOS that the earlier deferral couldn't.
 
 ## [0.4.4] - 2026-12-07
 
 Fixed
-- CW macro window locked up after editing a macro. The edit dialog was opened
-  synchronously from inside the button's own click / right-click handler, so the
-  button never received its mouse-release: on macOS it stayed stuck in the
-  "pressed" (greyed) state and kept an implicit mouse grab, which froze the
-  window to further clicks. The edit dialog is now opened on the next event-loop
-  tick (QTimer.singleShot(0, ...)) so the button releases cleanly first. The
-  edit handler is also re-entrancy-guarded and disposes the dialog afterwards.
+- CW macro window locked up after editing a macro (a modal opened from a button
+  handler left the button stuck with a mouse grab). Deferred the dialog.
 
 ## [0.4.3] - 2026-12-07
 
 Fixed
-- CW keying now follows the KY command spec exactly. The buffer is 24 characters
-  (not 20), and the old format sent a stray trailing space (`KY text ;`). Text
-  longer than one buffer was split into 20-char pieces and the two `KY` commands
-  raced, dropping characters from the start and end of the message (e.g.
-  "testing 5h3dx testing" came through truncated at both ends).
-  - Text up to 24 chars is now sent as a single `KY text;` (one blank, no
-    trailing space).
-  - Longer text is split on word boundaries into <=24-char pieces, each sent as
-    `KYW<piece>;`. The `W` (wait) form makes the K3 finish sending each piece
-    before it processes the next, so nothing is dropped.
-- CW sends now run on a short daemon thread, so pressing a macro (or editing one
-  and pressing it again) can never stall the GUI even on a slow remote link.
+- CW keying follows the KY spec: 24-char buffer, `KYW` continuation for longer
+  text (no dropped characters), and sends run off the GUI thread.
 
 ## [0.4.2] - 2026-12-07
 
 Fixed
-- CW macro buttons could still grey out and hang, sending nothing — root cause
-  was DNS, not the CW path. `self.host` kept the typed hostname and every
-  `sendto()` re-resolved it; a macro expands to several KY chunks, so a burst
-  fired several back-to-back `getaddrinfo` lookups on the GUI thread. Over a
-  hostname / Tailscale name that stalls the whole window (a single short command
-  is one cached lookup, so it slips through — which is why isolated commands
-  "worked" while macros froze). The host is now resolved to a numeric IP once at
-  connect time, so no `sendto()` ever touches DNS again.
+- CW macro buttons could grey out and hang. Root cause was DNS: `self.host` was
+  re-resolved on every `sendto()`, so a macro's burst of edges stalled the GUI.
+  The host is now resolved to a numeric IP once at connect.
 
 ## [0.4.1] - 2026-12-07
 
 Fixed
-- CW macro buttons still hung: CW sending moved out of rrclink and into the panel.
-  send_cw now sends 'KY <text> ;' (NK8O's proven format) in <=20-char chunks via
-  the normal command path — no sleeps, never blocks the GUI, and self-contained in
-  k3panel.py (no rrclink update needed).
-- PTT/VOX button on the Radio tab is now colored — green for VOX, gold for PTT —
-  and the Audio-tab per-mode keying checkboxes update it responsively.
+- CW sending is self-contained in the panel (`KY <text>;`), fixing the macro
+  button hang. PTT/VOX button coloured (green VOX / gold PTT).
 
 ## [0.4.0] - 2026-12-07
 
-Fixed
-- CW macro buttons froze (gray, no release) and sent nothing: send_cw_text paced
-  long messages with time.sleep on the GUI thread. The pacing now runs in a
-  background thread, so the UI never blocks.
-
-Added / Changed
-- CW window reorganized into tabs. **CW tab:** macro grid, Call/RST/Nr, type-ahead,
-  keyer-speed pull-down (persists; default 26 WPM), APF (AP) toggle, Stop.
-  **Settings tab:** sidetone level (ML), QSK full/semi toggle (SWH10), macro grid
-  size (rows x columns), and a placeholder for keying-device selection.
-- Prosign tags in macros: <KN> <AR> <BT> <AS> <SK> <VE> -> the K3 KY characters
-  ( + = % * ! (so the keyer sends the prosign).
-- Variable macro grid: choose rows and columns (1-8 each); macros are preserved.
-- Keyer speed persists and is restored to the radio on connect (default 26 WPM).
-- Main window CW section is now just an "Open CW window…" button (WPM slider and
-  text entry moved into the CW window).
-- Stop sends "KY @;" (the K3/K4 end-of-message character).
-
-Notes
-- CW pitch is read-only on the K3 (no CAT set command exists); it is set by the
-  K3/0 knob via the panel channel, which this software replaces — remote pitch
-  would require panel-protocol emulation.
-- QSK delay has no K3 CAT command; set it at the radio.
-- Keying-device (MIDI/Vail/serial) input is planned for a later version.
-
-## [0.3.0] - 2026-12-07
-
 Added
-- CW macros pop-out window (CW tab → "Macros…"), modeled on K4-Companion's CW
-  window: a grid of 12 editable macro buttons, Call/RST/Nr fields, type-ahead
-  entry, per-window WPM (KS), and a Stop button. Macro text supports the tags
-  <MYCALL> <CALL> <RST> <CNTR> <INCR> <DECR> <CLRLOG>, expanded at send time.
-  Macros, station call and serial number persist; sending uses the K3 keyer (KY).
-  Right-click a button (or tick Edit) to change its label/text.
+- CW macros pop-out window (modelled on K4-Companion): macro buttons with tag
+  expansion, Call/RST/Nr fields, type-ahead, prosigns, a variable rows×columns
+  grid, a Settings tab (sidetone, QSK, keyer speed, APF), and WPM control.
 
 ## [0.2.3] - 2026-12-07
 

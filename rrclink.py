@@ -155,6 +155,7 @@ class RrcLink:
         self.mic_queue = queue.Queue(maxsize=50)    # 320-byte frames from the mic
         self.cw_seq = 0
         self.t0 = time.monotonic()
+        self.cw_wpm = 20     # keyer speed used in the channel-05 keying fields
         self.running = False
 
     # ---------- SIP ----------
@@ -388,10 +389,20 @@ class RrcLink:
             n -= k
 
     def cw_key(self, down):
-        """Send a key-down/up edge with a millisecond timestamp (channel 05)."""
-        self.cw_seq = (self.cw_seq % 255) + 1
+        """Send one CW keying edge on channel 05, in the RemoteRig control-box
+        format captured from a real keying session:
+
+            [0x05][uint32 LE ms][key: 1=down/0=up][wpm][dit_ms][seq]
+
+        ms is a monotonic timestamp -- the radio reproduces the keying from the
+        deltas between edges. wpm and dit_ms (= 1000 // wpm, e.g. 15 WPM -> 66)
+        track the keyer speed; seq is a 1-byte counter that wraps at 256.
+        """
+        self.cw_seq = (self.cw_seq + 1) & 0xff
         ms = int((time.monotonic() - self.t0) * 1000) & 0xffffffff
-        self.cmd_send(CH_CW, struct.pack('<IB', ms, 1 if down else 0) + bytes([0x0f, 0x2a, self.cw_seq]))
+        wpm = max(5, min(99, int(self.cw_wpm)))
+        dit = max(1, min(255, 1000 // wpm))
+        self.cmd_send(CH_CW, struct.pack('<IBBBB', ms, 1 if down else 0, wpm, dit, self.cw_seq))
 
     def _handle_cmd(self, data):
         if not data:
@@ -537,6 +548,112 @@ class RrcLink:
             s.close()
 
 
+# ---------------- spectral-subtraction noise reduction ----------------
+class SpectralNR:
+    """Streaming spectral-subtraction noise reduction for the 8 kHz RX audio.
+
+    Overlap-add STFT with a sqrt-Hann window at 50% overlap (COLA-exact, so
+    pass-through is transparent). process() takes an int16 block and returns an
+    int16 block of the same length, with ~16 ms of added latency.
+
+    Noise is estimated by calibration: start_calibration() while parked on a
+    signal-free frequency, let a second or so of audio flow, then
+    finish_calibration() to average the captured magnitude spectra into the
+    noise estimate. Subtraction is magnitude-domain with an over-subtraction
+    factor (strength) and a spectral floor to limit musical noise.
+    """
+
+    def __init__(self, np, rate=RATE, n=256):
+        self.np = np
+        self.n = n
+        self.hop = n // 2
+        w = 0.5 - 0.5 * np.cos(2 * np.pi * np.arange(n) / n)   # periodic Hann
+        self.win = np.sqrt(w).astype(np.float32)
+        self.ibuf = np.zeros(0, dtype=np.float32)
+        self.ola = np.zeros(n, dtype=np.float32)
+        self.ready = np.zeros(0, dtype=np.float32)
+        self.noise_mag = np.zeros(n // 2 + 1, dtype=np.float32)
+        self.enabled = False
+        self.alpha = 2.0            # over-subtraction factor (strength)
+        self.beta = 0.08           # spectral floor, as a fraction of the input
+        self.calibrated = False
+        self._cal = False
+        self._cal_sum = None
+        self._cal_count = 0
+
+    def set_enabled(self, on):
+        self.enabled = bool(on)
+
+    def set_strength(self, alpha):
+        self.alpha = max(0.3, min(6.0, float(alpha)))
+
+    def set_params(self, alpha, beta):
+        # alpha = over-subtraction factor; beta = spectral floor (fraction of the
+        # input kept in every bin, which limits how much signal can be removed).
+        self.alpha = max(0.3, min(6.0, float(alpha)))
+        self.beta = max(0.01, min(0.5, float(beta)))
+
+    def active(self):
+        return self.enabled or self._cal
+
+    def start_calibration(self):
+        self._cal_sum = self.np.zeros(self.n // 2 + 1, dtype=self.np.float64)
+        self._cal_count = 0
+        self._cal = True
+
+    def finish_calibration(self):
+        self._cal = False                            # stop accumulation first
+        count = self._cal_count
+        if count > 0 and self._cal_sum is not None:
+            self.noise_mag = (self._cal_sum / count).astype(self.np.float32)
+            self.calibrated = True
+        self._cal_sum = None
+        return count
+
+    def process(self, x_int16):
+        np = self.np
+        if not self.active():
+            return x_int16
+        n, hop, win = self.n, self.hop, self.win
+        self.ibuf = np.concatenate([self.ibuf, x_int16.astype(np.float32)])
+        while len(self.ibuf) >= n:
+            frame = self.ibuf[:n] * win
+            X = np.fft.rfft(frame)
+            mag = np.abs(X)
+            cs = self._cal_sum                       # local ref: finish() may null it
+            if self._cal and cs is not None:
+                cs += mag                            # in-place, same object finish() reads
+                self._cal_count += 1
+            if self.enabled and self.calibrated:
+                clean = np.maximum(mag - self.alpha * self.noise_mag, self.beta * mag)
+                scale = np.ones_like(mag)
+                nz = mag > 1e-6
+                scale[nz] = clean[nz] / mag[nz]
+                # Smooth the per-bin gain across frequency: isolated attenuated
+                # bins are what's heard as "musical noise", and smoothing also
+                # keeps voice formants more natural.
+                scale = np.convolve(scale, np.array([0.25, 0.5, 0.25], dtype=np.float32),
+                                    mode='same')
+                Y = X * scale
+            else:
+                Y = X                        # transparent until calibrated/enabled
+            y = np.fft.irfft(Y, n).astype(np.float32) * win
+            self.ola += y
+            self.ready = np.concatenate([self.ready, self.ola[:hop].copy()])
+            self.ola[:n - hop] = self.ola[hop:]
+            self.ola[n - hop:] = 0.0
+            self.ibuf = self.ibuf[hop:]
+        need = len(x_int16)
+        if len(self.ready) < need:           # startup: fill the latency with zeros
+            out = np.concatenate([np.zeros(need - len(self.ready), dtype=np.float32),
+                                  self.ready])
+            self.ready = np.zeros(0, dtype=np.float32)
+        else:
+            out = self.ready[:need]
+            self.ready = self.ready[need:]
+        return np.clip(out, -32768, 32767).astype(np.int16)
+
+
 # ---------------- audio I/O for the test client ----------------
 class AudioIO:
     """Speaker playback with a small jitter buffer, and mic capture, via sounddevice."""
@@ -579,6 +696,7 @@ class AudioIO:
             pass
         self.pending = np.zeros(0, dtype=np.int16)
         self._last_sample = 0                        # continuity anchor for upsampling
+        self.nr = SpectralNR(np, RATE)               # spectral-subtraction NR (8 kHz)
         out_kw = {} if latency is None else {'latency': latency}
         self.out = sd.OutputStream(samplerate=self.dev_rate, channels=1, dtype='int16',
                                    blocksize=FRAME * self.ratio, device=out_device,
@@ -641,6 +759,8 @@ class AudioIO:
         self.pending = self.pending[need:]
         if len(x) < need:
             x = np.concatenate([x, np.zeros(need - len(x), dtype=np.int16)])
+        if self.nr.active():                          # spectral-subtraction NR (8 kHz)
+            x = self.nr.process(x)
         if self.ratio > 1:
             # Upsample 8 k -> dev rate. Anchor the interpolation to the previous
             # block's last sample so there is no discontinuity at the block

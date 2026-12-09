@@ -28,15 +28,17 @@ elif sys.platform.startswith('win'):
 else:
     ICON = os.path.join(ASSETS, 'k3panel.png')
 
-# numpy, sounddevice (incl. its PortAudio binary) and PyQt6 are handled by
-# PyInstaller's built-in / contrib hooks; we only need to name our own modules
-# (catbridge is imported lazily, so it must be listed explicitly).
+# numpy, sounddevice (incl. its PortAudio binary), PyQt6 and rtmidi are handled
+# by PyInstaller's built-in / contrib hooks; we only need to name our own modules
+# (catbridge, rrclink, vailkeyer are imported lazily/conditionally) plus the
+# optional serial/MIDI backends.
 a = Analysis(
     [os.path.join(ROOT, 'k3panel.py')],
     pathex=[ROOT],
     binaries=[],
     datas=[(os.path.join(ASSETS, 'k3panel.png'), '.')],
-    hiddenimports=['catbridge', 'rrclink', 'sounddevice', 'numpy'],
+    hiddenimports=['catbridge', 'rrclink', 'vailkeyer', 'sounddevice', 'numpy',
+                   'rtmidi', 'serial'],
     hookspath=[],
     runtime_hooks=[],
     excludes=[],

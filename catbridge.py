@@ -70,11 +70,17 @@ class CatBridge:
         self._ptys = []                 # list of master fds
         self._tcp = None
         self._tcp_clients = []
+        self._serials = []              # pyserial ports (for Windows com0com etc.)
         self._lock = threading.Lock()
 
     # ---------- lifecycle ----------
-    def start(self, n_ptys=2, tcp_port=None):
-        """Create the virtual ports. Returns a list of human-readable endpoints."""
+    def start(self, n_ptys=2, tcp_port=None, bind_host='127.0.0.1', serial_ports=None):
+        """Create the virtual ports. Returns a list of human-readable endpoints.
+        bind_host is the TCP listener address: '127.0.0.1' (this machine only) or
+        '0.0.0.0' (all interfaces — reachable over the LAN / Tailscale).
+        serial_ports is a list of serial/COM port names to open with pyserial —
+        the Windows path: pair them with com0com and point the client at the other
+        end (e.g. open 'COM11' here, WSJT-X opens 'COM10')."""
         self.running = True
         paths = []
         if HAVE_PTY and n_ptys > 0:
@@ -97,14 +103,50 @@ class CatBridge:
             try:
                 srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                srv.bind(('127.0.0.1', int(tcp_port)))
+                srv.bind((bind_host, int(tcp_port)))
                 srv.listen(5)
                 self._tcp = srv
                 threading.Thread(target=self._tcp_accept, daemon=True).start()
-                paths.append(f'TCP 127.0.0.1:{int(tcp_port)}')
+                paths.append(f'TCP {bind_host}:{int(tcp_port)}')
             except Exception as e:
                 self.log(f'TCP listener failed: {e}')
+        if serial_ports:
+            try:
+                import serial
+            except Exception:
+                serial = None
+                self.log('Serial/COM bridge needs pyserial (pip install pyserial).')
+            if serial:
+                for name in serial_ports:
+                    name = name.strip()
+                    if not name:
+                        continue
+                    try:
+                        ser = serial.Serial(name, 38400, timeout=0.2)
+                        self._serials.append(ser)
+                        threading.Thread(target=self._serial_reader, args=(ser,),
+                                         daemon=True).start()
+                        paths.append(f'Serial {name}')
+                    except Exception as e:
+                        self.log(f'Serial port {name} failed: {e}')
         return paths
+
+    def _serial_reader(self, ser):
+        buf = b''
+        while self.running:
+            try:
+                data = ser.read(256)        # blocks up to the timeout, then returns b''
+            except Exception:
+                break
+            if data:
+                buf += data
+                cmds, buf = split_cmds(buf)
+                if cmds:
+                    self._dispatch(cmds, ser)
+        try:
+            ser.close()
+        except Exception:
+            pass
 
     def stop(self):
         self.running = False
@@ -114,6 +156,12 @@ class CatBridge:
             except Exception:
                 pass
         self._ptys.clear()
+        for ser in self._serials:
+            try:
+                ser.close()
+            except Exception:
+                pass
+        self._serials.clear()
         if self._tcp:
             try:
                 self._tcp.close()
@@ -207,9 +255,14 @@ class CatBridge:
                     os.write(origin, data)
                 except Exception:
                     pass                       # buffer full / no reader: drop
-        else:                                  # a TCP client socket
+        elif hasattr(origin, 'sendall'):       # a TCP client socket
             try:
                 origin.sendall(data)
+            except Exception:
+                pass
+        else:                                  # a pyserial port
+            try:
+                origin.write(data)
             except Exception:
                 pass
 

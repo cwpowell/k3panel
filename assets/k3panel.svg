@@ -11,27 +11,18 @@
       <stop offset="1" stop-color="#b9cbe6"/>
     </linearGradient>
   </defs>
-
-  <!-- rounded tile -->
   <rect x="32" y="32" width="960" height="960" rx="196" ry="196" fill="url(#bg)"/>
   <rect x="32" y="32" width="960" height="960" rx="196" ry="196" fill="none" stroke="#0a2038" stroke-width="10" opacity="0.6"/>
-
-  <!-- radio waves emanating from the antenna tip -->
   <g fill="none" stroke="#f6c445" stroke-linecap="round">
     <path d="M 512 300 m -150 -40 a 158 158 0 0 1 300 0" stroke-width="26" opacity="0.95"/>
     <path d="M 512 300 m -236 -58 a 244 244 0 0 1 472 0" stroke-width="24" opacity="0.6"/>
     <path d="M 512 300 m -322 -78 a 330 330 0 0 1 644 0" stroke-width="22" opacity="0.32"/>
   </g>
-
-  <!-- vertical antenna mast + base -->
   <g fill="url(#metal)">
     <circle cx="512" cy="300" r="34"/>
     <rect x="496" y="300" width="32" height="300" rx="12"/>
     <path d="M 420 600 L 604 600 L 560 672 L 464 672 Z"/>
   </g>
-
-  <!-- K3 wordmark -->
   <text x="512" y="880" font-family="Helvetica, Arial, sans-serif" font-weight="900"
-        font-size="300" fill="#ffffff" text-anchor="middle"
-        letter-spacing="6">K3</text>
+        font-size="300" fill="#ffffff" text-anchor="middle" letter-spacing="6">K3</text>
 </svg>
