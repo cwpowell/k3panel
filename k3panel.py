@@ -57,7 +57,7 @@ from PyQt6.QtWidgets import (                                      # noqa: E402
 
 # Single source of truth for the app version. The window title shows it, the
 # Server tab shows it, and the build scripts read it from here (see build/).
-__version__ = '0.9.1'
+__version__ = '0.9.3'
 
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
@@ -475,7 +475,6 @@ class K3Panel(QWidget):
         lay.addWidget(self._meter_gain_group())
         lay.addWidget(self._noise_group())
         lay.addWidget(self._tx_group())
-        lay.addWidget(self._cw_group())
         lay.addStretch(1)
         return w
 
@@ -586,6 +585,12 @@ class K3Panel(QWidget):
         self.bw_box_b.activated.connect(self._apply_bw_b)
         grid.addWidget(QLabel('B: Mode'), 1, 0); grid.addWidget(self.mode_box_b, 1, 1)
         grid.addWidget(QLabel('BW'), 1, 2); grid.addWidget(self.bw_box_b, 1, 3)
+        # CW window button, tucked in line with the VFO B mode/bandwidth row
+        self.macros_btn = QPushButton('CW window')
+        self.macros_btn.setToolTip('CW macros, keyer speed, sidetone, QSK, APF and keying '
+                                   'device. Opens automatically when VFO A is set to CW.')
+        self.macros_btn.clicked.connect(self._open_cw_macros)
+        grid.addWidget(self.macros_btn, 1, 4, 1, 2)
         self.rit_btn = QPushButton('RIT'); self.rit_btn.setCheckable(True); self.rit_btn.setFixedWidth(46)
         self.rit_btn.clicked.connect(lambda on: self._rit_xit('RT', on))
         self.xit_btn = QPushButton('XIT'); self.xit_btn.setCheckable(True); self.xit_btn.setFixedWidth(46)
@@ -674,16 +679,7 @@ class K3Panel(QWidget):
         grid.addWidget(self.pwr_lbl, 1, 0); grid.addWidget(self.pwr, 1, 1, 1, 3)
         return g
 
-    def _cw_group(self):
-        g = QGroupBox('CW')
-        grid = QGridLayout(g)
-        self.macros_btn = QPushButton('Open CW window…')
-        self.macros_btn.setToolTip('CW macros, keyer speed, sidetone, QSK and APF.')
-        self.macros_btn.clicked.connect(self._open_cw_macros)
-        grid.addWidget(self.macros_btn, 0, 0)
-        return g
-
-    def _open_cw_macros(self):
+    def _open_cw_macros(self, auto=False):
         if self.cw_macros is None:
             self.cw_macros = CWMacros(self)
             geom = self.settings.value('cw_geom')
@@ -694,7 +690,8 @@ class K3Panel(QWidget):
                 self.cw_macros.move(fg.right() + 8, fg.top())
         self.cw_macros.show()
         self.cw_macros.raise_()
-        self.cw_macros.activateWindow()
+        if not auto:                                       # don't steal focus on auto-open
+            self.cw_macros.activateWindow()
         self.settings.setValue('cw_open', 'true'); self.settings.sync()
 
     # ---------- Receive tab ----------
@@ -1068,7 +1065,7 @@ class K3Panel(QWidget):
         box = QGroupBox('RemoteRig / radio connection')
         grid = QGridLayout(box)
         self.ip_edit = QLineEdit(); self.ip_edit.setPlaceholderText('radio-side RRC IP')
-        self.port_edit = QLineEdit('45025'); self.port_edit.setPlaceholderText('starting port')
+        self.port_edit = QLineEdit('13000'); self.port_edit.setPlaceholderText('starting port')
         self.port_edit.setFixedWidth(90)
         self.pw_edit = QLineEdit(); self.pw_edit.setPlaceholderText('SIP password')
         self.pw_edit.setEchoMode(QLineEdit.EchoMode.Password)
@@ -1140,7 +1137,7 @@ class K3Panel(QWidget):
         if not prof:
             return
         self.ip_edit.setText(prof.get('ip', ''))
-        self.port_edit.setText(str(prof.get('port', '45025')))
+        self.port_edit.setText(str(prof.get('port', '13000')))
         self.pw_edit.setText(prof.get('pw', ''))
         self.settings.setValue('profile_current', self.profile_combo.currentText().strip())
         self.settings.sync()
@@ -1152,7 +1149,7 @@ class K3Panel(QWidget):
             return
         d = self._load_profiles()
         d[name] = {'ip': self.ip_edit.text().strip(),
-                   'port': self.port_edit.text().strip() or '45025',
+                   'port': self.port_edit.text().strip() or '13000',
                    'pw': self.pw_edit.text()}
         self._store_profiles(d)
         self.settings.setValue('profile_current', name); self.settings.sync()
@@ -1174,11 +1171,11 @@ class K3Panel(QWidget):
         s = self.settings
         # migrate an older "ip:port" address if present
         old = s.value('addr', '')
-        ip, port = old, s.value('port', '45025')
+        ip, port = old, s.value('port', '13000')
         if old and ':' in old:
             ip, port = old.rsplit(':', 1)
         self.ip_edit.setText(s.value('ip', ip or ''))
-        self.port_edit.setText(str(s.value('port', port) or '45025'))
+        self.port_edit.setText(str(s.value('port', port) or '13000'))
         self.pw_edit.setText(s.value('pw', ''))
         # connection profiles: load the list, select the last-used, and migrate
         # any pre-profiles single connection into a "Default" profile.
@@ -1346,6 +1343,9 @@ class K3Panel(QWidget):
         self.send_mode_btn.setChecked(vox)
         self.send_mode_btn.blockSignals(False)
         self._update_send_mode_ui(vox)
+        # Auto-open the CW window when VFO A moves into CW (the usual TX VFO).
+        if cls == 'cw':
+            self._open_cw_macros(auto=True)
 
     def _vox_tick(self):
         """Fast poll: update the mic meter, and — only in a voice mode with VOX
@@ -1631,7 +1631,7 @@ class K3Panel(QWidget):
         try:
             base = int(self.port_edit.text().strip())
         except ValueError:
-            base = 45025
+            base = 13000
         if not host or not pw:
             self.status.setText('Enter radio IP and SIP password (Server tab).')
             self.tabs.setCurrentWidget(self.server_tab); return
@@ -2417,9 +2417,15 @@ class CWMacros(QWidget):
 
 def resource_path(name):
     # Locate a bundled resource both in development and inside a PyInstaller
-    # one-file/one-dir build (where data files live under sys._MEIPASS).
+    # one-file/one-dir build (where data files live under sys._MEIPASS). In a dev
+    # run from the repo, also look in assets/ so a root copy isn't required.
     base = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(base, name)
+    p = os.path.join(base, name)
+    if not os.path.exists(p):
+        alt = os.path.join(base, 'assets', name)
+        if os.path.exists(alt):
+            return alt
+    return p
 
 
 def main():

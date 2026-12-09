@@ -5,6 +5,25 @@ MAJOR.MINOR.PATCH. The running version is shown in the window title and on the
 Server tab, and is the single source in `k3panel.py` (`__version__`) that the
 build scripts read.
 
+## [0.9.3] - 2026-12-09
+
+Changed
+- Default starting port is now **13000** (the RemoteRig default) instead of 45025.
+  Only affects a fresh install — a saved port or profile is unchanged.
+
+## [0.9.2] - 2026-12-09
+
+Changed
+- The "Open CW window" button is now a compact "CW window" button in the
+  Mode/Band/Filter group, in line with the VFO B mode and bandwidth — the
+  separate CW group is gone, shortening the window.
+- The CW window opens automatically when VFO A (the usual transmit VFO) is set to
+  CW. (It doesn't steal focus, and still opens manually from the button.)
+
+Fixed
+- Icon loading falls back to `assets/` in a dev run, so a root copy of
+  `k3panel.png` isn't required (the frozen build already bundles it).
+
 ## [0.9.1] - 2026-12-09
 
 Added
