@@ -49,7 +49,7 @@ except Exception:
     AudioIO = None
 
 from PyQt6.QtCore import Qt, QObject, QTimer, QSettings, pyqtSignal  # noqa: E402
-from PyQt6.QtGui import QFont, QIcon                               # noqa: E402
+from PyQt6.QtGui import QFont, QIcon, QShortcut, QKeySequence      # noqa: E402
 from PyQt6.QtWidgets import (                                      # noqa: E402
     QApplication, QWidget, QLabel, QLineEdit, QPushButton, QSlider, QProgressBar,
     QGridLayout, QHBoxLayout, QVBoxLayout, QGroupBox, QComboBox, QTabWidget,
@@ -57,7 +57,7 @@ from PyQt6.QtWidgets import (                                      # noqa: E402
 
 # Single source of truth for the app version. The window title shows it, the
 # Server tab shows it, and the build scripts read it from here (see build/).
-__version__ = '0.9.7a'
+__version__ = '0.9.7c'
 
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
@@ -216,7 +216,8 @@ class K3Radio(QObject):
     # last AF level and keyer speed instead (see on_state).
     INITIAL = ('FA;', 'FB;', 'MD;', 'MD$;', 'BW;', 'BW$;', 'RT;', 'XT;', 'RO;', 'FT;',
                'RG;', 'PC;', 'MG;', 'TM;', 'BN;', 'PS;', 'TQ;',
-               'GT;', 'IS;', 'CW;', 'ML;', 'CP;', 'ES;', 'AP;', 'AN;', 'NB;', 'IF;')
+               'GT;', 'IS;', 'CW;', 'ML;', 'CP;', 'ES;', 'AP;', 'AN;', 'NB;',
+               'PA;', 'RA;', 'IF;')
 
     # Pure-mnemonic commands (no data) that still DON'T get a reply from the K3.
     NO_REPLY = {'TX', 'RX', 'UP', 'DN', 'RC', 'RU', 'RD'}
@@ -501,6 +502,21 @@ class K3Panel(QWidget):
         self.status = QLabel('Not connected.')
         root.addWidget(self.status)
 
+        # Space bar toggles PTT (voice PTT mode only). It still types normally in
+        # a text field; elsewhere it keys/unkeys like clicking the PTT button.
+        self._ptt_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Space), self)
+        self._ptt_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+        self._ptt_shortcut.activated.connect(self._space_ptt)
+
+    def _space_ptt(self):
+        fw = QApplication.focusWidget()
+        if isinstance(fw, QLineEdit):
+            fw.insert(' '); return                 # keep space working in text fields
+        if isinstance(fw, QComboBox) and fw.isEditable() and fw.lineEdit() is not None:
+            fw.lineEdit().insert(' '); return
+        if self.ptt_btn.isEnabled():
+            self.ptt_btn.click()                   # toggles + fires _on_ptt
+
     def _bottom_strip(self):
         bar = QHBoxLayout()
         self.led = QLabel(); self.led.setFixedSize(16, 16); self._set_led('grey')
@@ -614,6 +630,7 @@ class K3Panel(QWidget):
     def _mode_band_group(self):
         g = QGroupBox('Mode / Band / Filter')
         grid = QGridLayout(g)
+        rlabel = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         self.mode_box = self._mode_box()
         self.mode_box.activated.connect(self._on_mode_a_changed)
         self.band_box = QComboBox()
@@ -623,15 +640,19 @@ class K3Panel(QWidget):
         self.bw_box = self._bw_box()
         self.bw_box.activated.connect(self._apply_bw)
         grid.addWidget(QLabel('A: Mode'), 0, 0); grid.addWidget(self.mode_box, 0, 1)
-        grid.addWidget(QLabel('BW'), 0, 2); grid.addWidget(self.bw_box, 0, 3)
-        grid.addWidget(QLabel('Band'), 0, 4); grid.addWidget(self.band_box, 0, 5)
+        grid.addWidget(QLabel('BW'), 0, 2, 1, 1, rlabel); grid.addWidget(self.bw_box, 0, 3)
+        grid.addWidget(QLabel('Band'), 0, 4, 1, 1, rlabel); grid.addWidget(self.band_box, 0, 5)
         # VFO B mode / bandwidth (MD$ / BW$)
         self.mode_box_b = self._mode_box()
-        self.mode_box_b.activated.connect(lambda: self.radio.send(f'MD${self.mode_box_b.currentData()};'))
+        self.mode_box_b.activated.connect(self._on_mode_b_changed)
         self.bw_box_b = self._bw_box()
         self.bw_box_b.activated.connect(self._apply_bw_b)
         grid.addWidget(QLabel('B: Mode'), 1, 0); grid.addWidget(self.mode_box_b, 1, 1)
-        grid.addWidget(QLabel('BW'), 1, 2); grid.addWidget(self.bw_box_b, 1, 3)
+        grid.addWidget(QLabel('BW'), 1, 2, 1, 1, rlabel); grid.addWidget(self.bw_box_b, 1, 3)
+        # keep the label columns tight to their drop-downs
+        grid.setColumnStretch(1, 1); grid.setColumnStretch(3, 1); grid.setColumnStretch(5, 1)
+        for c in (0, 2, 4):
+            grid.setColumnStretch(c, 0)
         # small "CW" button, tucked in line with the VFO B mode/bandwidth row
         self.macros_btn = QPushButton('CW'); self.macros_btn.setFixedWidth(46)
         self.macros_btn.setToolTip('Open the CW window: macros, keyer speed, sidetone, QSK, APF '
@@ -683,6 +704,21 @@ class K3Panel(QWidget):
         self.rf.sliderReleased.connect(lambda: self.radio.send(f'RG{self.rf.value():03d};'))
         grid.addWidget(QLabel('AF'), 2, 0); grid.addWidget(self.af, 2, 1)
         grid.addWidget(QLabel('RF'), 3, 0); grid.addWidget(self.rf, 3, 1)
+        # RX front end: preamp (PA) and 10 dB attenuator (RA)
+        self.pre_btn = QPushButton('Preamp'); self.pre_btn.setCheckable(True)
+        self.pre_btn.setToolTip('RX preamplifier on/off (PA).')
+        self.pre_btn.clicked.connect(lambda on: self.radio.send(f'PA{1 if on else 0};'))
+        self.att_btn = QPushButton('Atten'); self.att_btn.setCheckable(True)
+        self.att_btn.setToolTip('RX 10 dB attenuator on/off (RA).')
+        self.att_btn.clicked.connect(lambda on: self.radio.send(f'RA{"01" if on else "00"};'))
+        self.ptt_btn = QPushButton('PTT'); self.ptt_btn.setCheckable(True)
+        self.ptt_btn.setToolTip('Manual transmit (voice PTT mode only). Click or press the '
+                                'space bar to key; again to unkey.')
+        self.ptt_btn.clicked.connect(self._on_ptt)
+        frow = QHBoxLayout()
+        frow.addWidget(self.pre_btn); frow.addWidget(self.att_btn)
+        frow.addStretch(1); frow.addWidget(self.ptt_btn)
+        grid.addLayout(frow, 4, 0, 1, 2)
         return g
 
     def _tx_group(self):
@@ -693,10 +729,6 @@ class K3Panel(QWidget):
                                       'Remembered per mode. The mic never keys TX in CW.')
         self.send_mode_btn.setStyleSheet('background-color: gold; font-weight: bold;')
         self.send_mode_btn.toggled.connect(self._on_send_mode)
-        self.ptt_btn = QPushButton('PTT'); self.ptt_btn.setCheckable(True)
-        self.ptt_btn.setToolTip('Manual transmit (voice PTT mode only). Click to key, '
-                                'click again to unkey.')
-        self.ptt_btn.clicked.connect(self._on_ptt)
         self.tune_btn = QPushButton('Carrier'); self.tune_btn.setCheckable(True)
         self.tune_btn.setToolTip('Key a carrier (SWH16). Click again to stop.')
         self.tune_btn.clicked.connect(self._on_tune)
@@ -723,7 +755,7 @@ class K3Panel(QWidget):
         self.pwr.sliderReleased.connect(lambda: self.radio.send(f'PC{self.pwr.value():03d};'))
         self.pwr.valueChanged.connect(lambda v: self.pwr_lbl.setText(f'PWR {v}'))   # live
         r0 = QHBoxLayout()
-        for wdg in (self.send_mode_btn, self.ptt_btn, self.tune_btn, self.atutune_btn,
+        for wdg in (self.send_mode_btn, self.tune_btn, self.atutune_btn,
                     self.atu_btn, self.ant_btn):
             r0.addWidget(wdg)
         grid.addLayout(r0, 0, 0, 1, 4)
@@ -1438,13 +1470,57 @@ class K3Panel(QWidget):
             cw = (self._keying_class() == 'cw')
             self.radio.send('VX1;' if (vox and cw) else 'VX0;')
 
-    def _on_mode_a_changed(self):
-        # Changing mode from the app is a CAT set, which AI2 does NOT echo, so
-        # update the keying class right away rather than waiting for the re-query.
-        code = self.mode_box.currentData()
+    # Default per-mode bandwidths, matching the radio's own behaviour on a
+    # mode change: CW 500 Hz, SSB 2700 Hz, DATA 3000 Hz. AM/FM are left as-is.
+    def _default_bw_hz(self, code):
+        try:
+            code = int(code)
+        except (TypeError, ValueError):
+            return None
+        if code in (3, 7):     # CW, CW-R
+            return 500
+        if code in (1, 2):     # LSB, USB
+            return 2700
+        if code in (6, 9):     # DATA, DATA-R
+            return 3000
+        return None            # AM / FM: leave the filter alone
+
+    def _apply_a_mode(self, code, default_bw=True):
+        """Set VFO A mode (MD) with its side effects. default_bw=True assigns the
+        mode's default filter (a dropdown pick); False keeps the current BW (a VFO
+        copy/swap, which carries its own bandwidth)."""
+        if code is None:
+            return
+        self._set_combo(self.mode_box, int(code) if str(code).isdigit() else code)
         self.radio.params['MD'] = str(code)
         self._apply_keying_for_mode()
         self._after_change(f'MD{code};')
+        if default_bw:
+            hz = self._default_bw_hz(code)
+            if hz is not None:
+                self._set_bw_combo(self.bw_box, hz)
+                self.radio.send(f'BW{hz // 10:04d};')
+
+    def _apply_b_mode(self, code, default_bw=True):
+        """Set VFO B mode (MD$); see _apply_a_mode for default_bw."""
+        if code is None:
+            return
+        self._set_combo(self.mode_box_b, int(code) if str(code).isdigit() else code)
+        self.radio.send(f'MD${code};')
+        self.radio.params['MD$'] = str(code)
+        if default_bw:
+            hz = self._default_bw_hz(code)
+            if hz is not None:
+                self._set_bw_combo(self.bw_box_b, hz)
+                self.radio.send(f'BW${hz // 10:04d};')
+
+    def _on_mode_a_changed(self):
+        # Changing mode from the app is a CAT set, which AI2 does NOT echo, so
+        # update the keying class right away rather than waiting for the re-query.
+        self._apply_a_mode(self.mode_box.currentData(), default_bw=True)
+
+    def _on_mode_b_changed(self):
+        self._apply_b_mode(self.mode_box_b.currentData(), default_bw=True)
 
     def _apply_keying_for_mode(self):
         """On connect / mode change, set the VOX/PTT switch from this mode's saved
@@ -1628,18 +1704,40 @@ class K3Panel(QWidget):
             else:
                 wdg.setStyleSheet('')
 
-    def _a_to_b(self):                             # copy VFO A -> B
+    def _set_bw_a(self, hz):                       # set VFO A bandwidth (BW) + UI
+        if hz is None:
+            return
+        self._set_bw_combo(self.bw_box, hz)
+        self.radio.send(f'BW{hz // 10:04d};')
+
+    def _set_bw_b(self, hz):                        # set VFO B bandwidth (BW$) + UI
+        if hz is None:
+            return
+        self._set_bw_combo(self.bw_box_b, hz)
+        self.radio.send(f'BW${hz // 10:04d};')
+
+    def _a_to_b(self):                             # copy VFO A -> B (freq + mode + BW)
         hz = self.vfoa.hz
         self.radio.send(f'FB{hz:011d};'); self.vfob.set_hz(hz)
+        self._apply_b_mode(self.mode_box.currentData(), default_bw=False)
+        self._set_bw_b(self.bw_box.currentData())
 
-    def _b_to_a(self):                             # copy VFO B -> A
+    def _b_to_a(self):                             # copy VFO B -> A (freq + mode + BW)
         hz = self.vfob.hz
         self.radio.send(f'FA{hz:011d};'); self.vfoa.set_hz(hz)
+        self._apply_a_mode(self.mode_box_b.currentData(), default_bw=False)
+        self._set_bw_a(self.bw_box_b.currentData())
 
-    def _swap_ab(self):                            # swap A <-> B
+    def _swap_ab(self):                            # swap A <-> B (freq + mode + BW)
         a, b = self.vfoa.hz, self.vfob.hz
+        ca, cb = self.mode_box.currentData(), self.mode_box_b.currentData()
+        ba, bb = self.bw_box.currentData(), self.bw_box_b.currentData()
         self.radio.send(f'FA{b:011d};'); self.radio.send(f'FB{a:011d};')
         self.vfoa.set_hz(b); self.vfob.set_hz(a)
+        self._apply_b_mode(ca, default_bw=False)
+        self._apply_a_mode(cb, default_bw=False)
+        self._set_bw_a(bb)
+        self._set_bw_b(ba)
 
     def _rit_xit(self, base, on):
         self.radio.send(f'{base}{1 if on else 0};'); self.radio.send('RO;')
@@ -1872,6 +1970,14 @@ class K3Panel(QWidget):
             self.nb_btn.blockSignals(True)
             self.nb_btn.setChecked(val.strip()[0] == '1')
             self.nb_btn.blockSignals(False)
+        elif base == 'PA' and val.strip():
+            self.pre_btn.blockSignals(True)
+            self.pre_btn.setChecked(val.strip()[0] == '1')
+            self.pre_btn.blockSignals(False)
+        elif base == 'RA' and val.strip():
+            self.att_btn.blockSignals(True)
+            self.att_btn.setChecked(val.strip().lstrip('0') != '')   # 00=off, 01=on
+            self.att_btn.blockSignals(False)
         elif base == 'CP' and val.isdigit():
             self.cmp.blockSignals(True); self.cmp.setValue(int(val)); self.cmp.blockSignals(False)
             self.cmp_lbl.setText(str(int(val)))

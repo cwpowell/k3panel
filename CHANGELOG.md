@@ -5,6 +5,35 @@ MAJOR.MINOR.PATCH. The running version is shown in the window title and on the
 Server tab, and is the single source in `k3panel.py` (`__version__`) that the
 build scripts read.
 
+## [0.9.7c] - 2026-12-09
+
+Added
+- **Default bandwidth follows a mode change** (matching the radio): picking CW
+  sets 500 Hz, SSB sets 2700 Hz, DATA sets 3000 Hz. AM/FM are left alone.
+- **Space bar toggles PTT** (voice PTT mode only). It still types a space in text
+  fields; anywhere else it keys/unkeys like the PTT button.
+
+Changed
+- **VFO copy/swap now carries bandwidth as well as mode.** A ▶ B, B ▶ A and
+  A ◀▶ B move each VFO's actual filter width along with its frequency and mode
+  (the copied width is kept as-is, not reset to the mode default).
+- The **PTT button** moved to the Radio tab's Meters/Gain row, beside Preamp/
+  Atten. Removing it from the Transmit button row also narrows the window.
+- Tightened the gap between the **BW** and **Band** labels and their drop-downs.
+
+## [0.9.7b] - 2026-12-09
+
+Added
+- **Preamp and Atten buttons** on the Radio tab (Meters / Gain group): toggle the
+  RX preamplifier (PA) and the 10 dB attenuator (RA). Both reflect the radio's
+  state on connect and when changed at the rig.
+
+Changed
+- **A ▶ B, B ▶ A and A ◀▶ B now carry the mode, not just the frequency.** Copying
+  A to B in CW leaves B in CW; B to A likewise; and A ◀▶ B swaps both VFOs' modes
+  along with their frequencies. (A → VFO-A mode changes also re-apply the keying
+  class and the auto CW-window behaviour.)
+
 ## [0.9.7a] - 2026-12-09
 
 Added
