@@ -5,6 +5,87 @@ MAJOR.MINOR.PATCH. The running version is shown in the window title and on the
 Server tab, and is the single source in `k3panel.py` (`__version__`) that the
 build scripts read.
 
+## [0.9.7k] - 2026-12-10
+
+Changed
+- Quieted the bridge diagnostics: the status line now stays clear during normal
+  CAT traffic and only reports a command that had to be dropped because the radio
+  wasn't connected. (The 0.9.7i link-thread crash guard was the real fix for the
+  bridge "no response / timeout"; a clean restart on it resolved the issue.)
+
+## [0.9.7j] - 2026-12-10
+
+Added
+- **Bridge diagnostics** on the status line: each CAT command from a client now
+  logs that it arrived, whether the radio was connected (and so forwarded, or
+  dropped), and whether a reply went back to the client — to pinpoint where a
+  "no response / timeout" is happening.
+
+## [0.9.7i] - 2026-12-10
+
+Fixed
+- **The link thread can no longer be killed by a single bad packet.** Previously
+  an unexpected or malformed datagram (e.g. a SIP 200 OK with no to-tag) would
+  throw out of the network loop and stop the thread — which silently killed BOTH
+  audio and CAT, so the bridge would accept a connection but never answer a query
+  (FA; → timeout), and only a disconnect/reconnect brought it back. The loop now
+  catches per-packet and per-iteration errors, logs them, and keeps running.
+- Tolerate a SIP 200 OK that arrives without a to-tag instead of crashing on it.
+
+## [0.9.7h] - 2026-12-10
+
+Changed
+- **Resync now re-establishes the audio session** (a fresh RemoteRig SIP INVITE),
+  the same cure as a disconnect/reconnect, instead of only rebuilding the local
+  audio pipeline. The earlier lightweight Resync couldn't fix the "level +
+  character" change a CAT client's connect-time burst provokes, because that
+  degraded stream comes from the RRC box and only a new session restarts it clean.
+  The CAT bridge stays up across the resync, so a connected logging program is not
+  disconnected.
+
+Fixed
+- A superseded link's late "closed" event can no longer clobber the state of a
+  newer link (which could otherwise show "disconnected" right after a resync).
+
+## [0.9.7g] - 2026-12-10
+
+Added
+- **Audio robustness fixes** for the dropouts/level-loss that could follow an ATU
+  tune or a CAT client (e.g. WSJT-X) flooding the command channel, and that used
+  to need a disconnect/reconnect to clear:
+  - The network loop now drains *every* queued datagram per wake instead of one,
+    so a burst of RTP can't back up in the kernel buffer and get dropped.
+  - The RTP socket gets a 1 MiB receive buffer (was the OS default), giving bursts
+    somewhere to sit; sockets are non-blocking.
+  - New **Resync** button (Noise group, beside Calibrate) rebuilds the audio
+    pipeline — fresh jitter buffer, cleared RTP backlog — without dropping the
+    link. The one-click version of the disconnect/reconnect cure.
+
+## [0.9.7f] - 2026-12-10
+
+Added
+- The **active connection profile** is now shown in the bottom strip, between the
+  POWER indicator and the Connect/Disconnect button. It updates when you select,
+  save, or delete a profile, and on startup.
+
+## [0.9.7e] - 2026-12-10
+
+Changed
+- CW window refinements: the font is now one point smaller than normal (up a
+  point from 0.9.7d) with a bit more vertical padding on the macro buttons, and
+  the macro buttons are narrower and packed to the left so they no longer stretch
+  across the window. A few Settings-tab labels were shortened (detail kept in
+  their tooltips) so the whole window is narrower (~403 px wide). Windows saved at
+  the previous size re-fit automatically on first open.
+
+## [0.9.7d] - 2026-12-10
+
+Changed
+- **The CW window is more compact.** Its font is two points smaller (text stays
+  crisp, not distorted), macro buttons are shorter, and the margins/spacing are
+  tightened — the window now fits in noticeably less space. A window saved at the
+  old size re-fits to the new smaller layout automatically the first time it opens.
+
 ## [0.9.7c] - 2026-12-09
 
 Added

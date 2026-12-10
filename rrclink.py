@@ -182,10 +182,20 @@ class RrcLink:
         self.log = log
         self.local_ip = local_ip_toward(host)
         self.socks = []
-        for p in ports:
+        for idx, p in enumerate(ports):
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            # Give the audio (RTP) socket a big receive buffer so a burst of
+            # packets -- after an ATU tune, or while a CAT client floods the
+            # command channel -- has somewhere to sit instead of overflowing and
+            # dropping audio. The command socket gets a moderate bump too.
+            want = (1 << 20) if idx == 1 else (1 << 18)     # 1 MiB RTP, 256 KiB others
+            try:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, want)
+            except OSError:
+                pass
             s.bind((bind_ip, p))
+            s.setblocking(False)                            # drain-all in _loop relies on this
             self.socks.append(s)
         self.sip_sock, self.rtp_sock, self.cmd_sock = self.socks
 
@@ -343,7 +353,9 @@ class RrcLink:
         elif code == 200 and self.state == 'connected':
             self._ack(cseq_num)                      # our ACK was lost; the 200 OK repeats
         elif code == 200:
-            self.to_tag = hdrs['to'].split('tag=')[1].split(';')[0]
+            to = hdrs.get('to', '')
+            if 'tag=' in to:                         # tolerate a 200 OK with no to-tag
+                self.to_tag = to.split('tag=')[1].split(';')[0]
             self._ack(cseq_num)
             self.cmd_send(CH_HANDSHAKE, b'\xff\xff\x04')
             self._info('8VOff')
@@ -550,6 +562,15 @@ class RrcLink:
         """Native sample rate of the selected codec (Hz)."""
         return CODECS.get(self.codec, CODECS['L16'])['rate']
 
+    def flush_rx_audio(self):
+        """Discard any RTP datagrams queued in the kernel buffer, so an audio
+        resync restarts from live packets instead of a backed-up burst."""
+        try:
+            while True:
+                self.rtp_sock.recvfrom(4096)
+        except (BlockingIOError, InterruptedError, OSError):
+            pass
+
     def _handle_rtp(self, data):
         if len(data) < 12:
             return
@@ -591,56 +612,77 @@ class RrcLink:
         frames = 0
         silence = b'\x00' * (FRAME * 2)
         while self.running:
-            now = time.monotonic()
-            r, _, _ = select.select(self.socks, [], [], max(0, min(next_frame - now, 0.02)))
-            for s in r:
-                try:
-                    data, addr = s.recvfrom(4096)
-                except OSError:
-                    continue
-                with self.lock:
-                    if s is self.sip_sock:   self._handle_sip(data)
-                    elif s is self.rtp_sock: self._handle_rtp(data)
-                    else:                    self._handle_cmd(data)
-            now = time.monotonic()
-            with self.lock:
-                for k, v in list(self.pending.items()):      # SIP retransmissions
-                    if now >= v[1]:
-                        if v[2] <= 0:
-                            del self.pending[k]
-                            if v[3] == 'INVITE' and self.state != 'connected':
-                                self._set_state('closed', 'no answer from radio side')
-                                self.running = False
-                        else:
-                            self._sip_send(v[0]); v[2] -= 1; v[1] = now + v[4]
-                if self.state != 'connected':
-                    next_frame = now + 0.02
-                    continue
-                while now >= next_frame:                      # 20 ms audio clock
-                    next_frame += 0.02
-                    frames += 1
-                    self.tx_seq += 1
-                    if self.ptt:
+            # One bad/unexpected packet must NEVER kill this thread: if it did,
+            # audio AND CAT would both stop dead and only a disconnect/reconnect
+            # would bring them back. So the whole iteration is guarded -- any
+            # exception is logged and the loop carries on.
+            try:
+                now = time.monotonic()
+                r, _, _ = select.select(self.socks, [], [], max(0, min(next_frame - now, 0.02)))
+                for s in r:
+                    # Drain EVERY datagram queued on this socket, not just one, so
+                    # a burst (post-tune RTP, or a CAT client flooding the command
+                    # channel) can't back up in the kernel buffer and get dropped.
+                    # Sockets are non-blocking.
+                    while True:
                         try:
-                            pcm = self.mic_queue.get_nowait()
-                        except queue.Empty:
-                            pcm = silence
-                        self._send_rtp(pcm)
-                    elif frames % 50 == 0:
-                        self._send_rtp(silence)
-                if now >= next_keepalive:
-                    next_keepalive = now + 30
-                    self._sip_send(b'\r\n\r\n')
-                    self.cmd_send(CH_KEEPALIVE, 'Dummy;')
-                if now >= next_ps:
-                    next_ps = now + 10
-                    self.panel('PS1;')
-                if self.tx_tune and self._tune_deadline and now >= self._tune_deadline:
-                    self.log('TUNE auto-stop (timeout)')
-                    self.stop_tx()
-                if (self.ptt or self.force_meter) and now >= self._next_meter:
-                    self._next_meter = now + 0.25        # poll TX bar-graph 4x/sec
-                    self.cmd_send(CH_CAT_OUT, 'BG;')
+                            data, addr = s.recvfrom(4096)
+                        except (BlockingIOError, InterruptedError):
+                            break
+                        except OSError:
+                            break
+                        with self.lock:
+                            try:
+                                if s is self.sip_sock:   self._handle_sip(data)
+                                elif s is self.rtp_sock: self._handle_rtp(data)
+                                else:                    self._handle_cmd(data)
+                            except Exception as e:
+                                self.log(f'packet handler error (ignored): {e!r}')
+                now = time.monotonic()
+                with self.lock:
+                    for k, v in list(self.pending.items()):      # SIP retransmissions
+                        if now >= v[1]:
+                            if v[2] <= 0:
+                                del self.pending[k]
+                                if v[3] == 'INVITE' and self.state != 'connected':
+                                    self._set_state('closed', 'no answer from radio side')
+                                    self.running = False
+                            else:
+                                self._sip_send(v[0]); v[2] -= 1; v[1] = now + v[4]
+                    if self.state != 'connected':
+                        next_frame = now + 0.02
+                        continue
+                    while now >= next_frame:                      # 20 ms audio clock
+                        next_frame += 0.02
+                        frames += 1
+                        self.tx_seq += 1
+                        if self.ptt:
+                            try:
+                                pcm = self.mic_queue.get_nowait()
+                            except queue.Empty:
+                                pcm = silence
+                            self._send_rtp(pcm)
+                        elif frames % 50 == 0:
+                            self._send_rtp(silence)
+                    if now >= next_keepalive:
+                        next_keepalive = now + 30
+                        self._sip_send(b'\r\n\r\n')
+                        self.cmd_send(CH_KEEPALIVE, 'Dummy;')
+                    if now >= next_ps:
+                        next_ps = now + 10
+                        self.panel('PS1;')
+                    if self.tx_tune and self._tune_deadline and now >= self._tune_deadline:
+                        self.log('TUNE auto-stop (timeout)')
+                        self.stop_tx()
+                    if (self.ptt or self.force_meter) and now >= self._next_meter:
+                        self._next_meter = now + 0.25        # poll TX bar-graph 4x/sec
+                        self.cmd_send(CH_CAT_OUT, 'BG;')
+            except Exception as e:
+                try:
+                    self.log(f'link loop error (continuing): {e!r}')
+                except Exception:
+                    pass
+                time.sleep(0.01)
 
     def close(self):
         if self.state == 'connected':

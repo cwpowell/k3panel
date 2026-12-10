@@ -57,7 +57,7 @@ from PyQt6.QtWidgets import (                                      # noqa: E402
 
 # Single source of truth for the app version. The window title shows it, the
 # Server tab shows it, and the build scripts read it from here (see build/).
-__version__ = '0.9.7c'
+__version__ = '0.9.7k'
 
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
@@ -257,8 +257,12 @@ class K3Radio(QObject):
             self.link = RrcLink(host, pw, ports=ports, log=self.sig_log.emit)
         except Exception as e:
             self.sig_state.emit('error', str(e)); return False
+        lk = self.link
         self.link.on_cat = self._on_cat
-        self.link.on_state = self._on_state
+        # Bind the link identity into the callback so a superseded link's late
+        # 'closed' (emitted when its thread finally exits) can't clobber the
+        # state of a newer link -- important when Resync re-establishes in place.
+        self.link.on_state = lambda s, i='', _lk=lk: self._on_state(s, i, _lk)
         self.link.set_codec(self._codec)
         try:
             self.link.start()
@@ -271,7 +275,9 @@ class K3Radio(QObject):
         if self.link is not None:
             self.link.set_codec(self._codec)
 
-    def _on_state(self, state, info=''):
+    def _on_state(self, state, info='', link=None):
+        if link is not None and link is not self.link:
+            return                                   # stale callback from a superseded link
         self.connected = (state == 'connected')
         if state == 'connected':
             self.send('K31;')                        # K3 extended mode (fuller CAT responses)
@@ -525,8 +531,17 @@ class K3Panel(QWidget):
         bar.addWidget(self.led)
         bar.addWidget(QLabel('POWER'))
         bar.addStretch(1)
+        self.active_profile_lbl = QLabel('')
+        self.active_profile_lbl.setStyleSheet('color: gray;')
+        bar.addWidget(self.active_profile_lbl)
+        bar.addStretch(1)
         bar.addWidget(self.connect_btn)
         return bar
+
+    def _update_active_profile_label(self):
+        name = (self.profile_combo.currentText().strip()
+                if hasattr(self, 'profile_combo') else '')
+        self.active_profile_lbl.setText(f'Profile: {name}' if name else '')
 
     # ---------- Radio tab ----------
     def _radio_tab(self):
@@ -577,14 +592,23 @@ class K3Panel(QWidget):
         self.nr_offset.activated.connect(
             lambda _=0: self.settings.setValue('nr_offset_hz', self.nr_offset.currentData()))
         grid.addWidget(self.nr_offset, 0, 5)
-        # Calibrate + status on the next row.
+        # Calibrate + Resync + status on the next row (one strip, so adding the
+        # Resync button doesn't change the column widths above it).
         self.nr_cal_btn = QPushButton('Calibrate')
         self.nr_cal_btn.setToolTip('Briefly QSY off frequency, sample the band noise, and return.')
         self.nr_cal_btn.clicked.connect(self._on_nr_calibrate)
-        grid.addWidget(self.nr_cal_btn, 1, 0, 1, 2)
+        self.resync_btn = QPushButton('Resync')
+        self.resync_btn.setToolTip('Re-establish the audio session (a fresh RemoteRig connection) '
+                                   'in one click, keeping the CAT bridge up so a logging program '
+                                   'stays connected. Use if the audio level or character changes '
+                                   'after an ATU tune or a CAT client connects.')
+        self.resync_btn.clicked.connect(self._resync_audio)
         self.nr_status = QLabel('Not calibrated.'); self.nr_status.setStyleSheet('color: gray;')
         self.nr_status.setWordWrap(True)
-        grid.addWidget(self.nr_status, 1, 2, 1, 4)
+        crow = QHBoxLayout()
+        crow.addWidget(self.nr_cal_btn); crow.addWidget(self.resync_btn)
+        crow.addWidget(self.nr_status, 1)
+        grid.addLayout(crow, 1, 0, 1, 6)
         self.nr_status_sig.connect(self.nr_status.setText)
         self.nr_enabled_sig.connect(self._reflect_nr_enabled)
         self.nr_busy_sig.connect(self.nr_cal_btn.setEnabled)
@@ -791,10 +815,14 @@ class K3Panel(QWidget):
         if self.cw_macros is None:
             self.cw_macros = CWMacros(self)
             geom = self.settings.value('cw_geom')
-            if geom is not None:
+            ver = self.settings.value('cw_layout_ver')
+            if geom is not None and str(ver) == str(CWMacros.LAYOUT_VER):
                 self.cw_macros.restoreGeometry(geom)       # saved size + position
             else:
-                fg = self.frameGeometry()                  # place adjacent to main
+                # first run, or the layout shrank since the saved size: fit to the
+                # (now smaller) content and place adjacent to the main window.
+                self.cw_macros.resize(self.cw_macros.sizeHint())
+                fg = self.frameGeometry()
                 self.cw_macros.move(fg.right() + 8, fg.top())
         self.cw_macros.show()
         self.cw_macros.raise_()
@@ -1141,7 +1169,15 @@ class K3Panel(QWidget):
                 self.status.setText(f'Bridge unavailable: {e}')
                 self.bridge_btn.blockSignals(True); self.bridge_btn.setChecked(False)
                 self.bridge_btn.blockSignals(False); return
-            self.bridge = CatBridge(self.radio.send, self.radio.set_ptt,
+            # Forward client commands, but only speak up on the status line when
+            # something is wrong (a command dropped because the radio isn't
+            # connected) -- normal traffic stays quiet so the status line is usable.
+            def _bridge_send(cmd, origin='panel'):
+                if not (self.radio.link and self.radio.connected):
+                    self.radio.sig_log.emit(f'bridge ← {(cmd or "").strip()}  '
+                                            f'DROPPED: radio not connected')
+                self.radio.send(cmd, origin)
+            self.bridge = CatBridge(_bridge_send, self.radio.set_ptt,
                                     log=lambda m: self.status.setText(str(m)))
             port = self.tcp_port.value() if self.tcp_btn.isChecked() else None
             bind = self.tcp_bind.currentData() or '127.0.0.1'
@@ -1284,6 +1320,7 @@ class K3Panel(QWidget):
             self._restore_combo(self.in_combo, prof.get('in_dev'))
         self.settings.setValue('profile_current', self.profile_combo.currentText().strip())
         self.settings.sync()
+        self._update_active_profile_label()
 
     def _save_profile(self):
         name = self.profile_combo.currentText().strip()
@@ -1304,6 +1341,7 @@ class K3Panel(QWidget):
         self._store_profiles(d)
         self.settings.setValue('profile_current', name); self.settings.sync()
         self._refresh_profile_combo(select=name)
+        self._update_active_profile_label()
         self.status.setText(f'Saved profile “{name}”.')
 
     def _delete_profile(self):
@@ -1314,6 +1352,7 @@ class K3Panel(QWidget):
             self._store_profiles(d)
             self._refresh_profile_combo()
             self._on_profile_selected()
+            self._update_active_profile_label()
             self.status.setText(f'Deleted profile “{name}”.')
 
     # ---------- settings persistence ----------
@@ -1346,6 +1385,7 @@ class K3Panel(QWidget):
             if i >= 0:
                 self.profile_combo.setCurrentIndex(i)
             self._on_profile_selected()
+        self._update_active_profile_label()
         # keying default per mode (CW -> VOX, SSB -> PTT, ...)
         # audio
         self.af.setValue(int(s.value('af', 180)))                 # restore last AF level
@@ -1840,6 +1880,27 @@ class K3Panel(QWidget):
         else:
             self._show_audio_devices()
 
+    def _resync_audio(self):
+        """Re-establish the RemoteRig audio session (a fresh SIP INVITE), the way
+        a disconnect/reconnect does -- but in one click and WITHOUT dropping the
+        CAT bridge, so a connected logging program stays connected. This is the
+        real cure for the 'level + character' audio change that a CAT client's
+        connect-time burst can provoke in the RRC box: rebuilding only the local
+        audio pipeline doesn't fix it, because the degraded stream is coming from
+        the box and only a new INVITE restarts it clean."""
+        if not self.radio.connected:
+            self.status.setText('Connect first to resync audio.'); return
+        host = self.ip_edit.text().strip()
+        pw = self.pw_edit.text()
+        ports = self._parse_ports(self.port_edit.text())
+        if ports is None or not host:
+            self.status.setText('Resync needs the Server-tab IP and port.'); return
+        if self.audio:
+            self.audio.close(); self.audio = None
+        self.radio.set_codec(self.codec_box.currentData())
+        self.status.setText('Resyncing audio (new session)…')
+        self.radio.connect_radio(host, pw, ports)   # closes old link, fresh INVITE
+
     # ---------- actions ----------
     def toggle_connect(self):
         if self.radio.connected:
@@ -2096,6 +2157,7 @@ class CWMacros(QWidget):
       prosigns <KN> <AR> <BT> <AS> <SK> <VE>  (K3 KY chars ( + = % * !)
     Macros, grid size, station call, serial and keyer speed persist in QSettings.
     Sending uses the K3 keyer (KY)."""
+    LAYOUT_VER = 3                      # bump when the layout shrinks, to re-fit old windows
     TAGS = ('MYCALL', 'CALL', 'RST', 'CNTR', 'INCR', 'DECR', 'CLRLOG',
             'KN', 'AR', 'BT', 'AS', 'SK', 'VE')
     PROSIGNS = {'KN': '(', 'AR': '+', 'BT': '=', 'AS': '%', 'SK': '*', 'VE': '!'}
@@ -2120,6 +2182,14 @@ class CWMacros(QWidget):
         self.panel = panel
         self.s = panel.settings
         self.setWindowTitle('CW')
+        # Shrink the whole window's font a couple of points (child widgets inherit),
+        # to make the CW window as compact as possible without distorting the text.
+        f = self.font()
+        ps = f.pointSize()
+        if ps <= 0:
+            ps = QApplication.instance().font().pointSize()
+        if ps > 0:
+            f.setPointSize(max(7, ps - 1)); self.setFont(f)
         self.serial = self._int('cw_serial', 1)
         self.rows = max(1, min(8, self._int('cw_rows', 3)))
         self.cols = max(1, min(8, self._int('cw_cols', 4)))
@@ -2158,6 +2228,7 @@ class CWMacros(QWidget):
     # ---------- build ----------
     def _build(self):
         outer = QVBoxLayout(self)
+        outer.setContentsMargins(4, 4, 4, 4); outer.setSpacing(3)
         self.tabs = QTabWidget()
         self.tabs.addTab(self._main_tab(), 'CW')
         self.tabs.addTab(self._edit_tab(), 'Edit')
@@ -2169,6 +2240,7 @@ class CWMacros(QWidget):
         # whole app is shutting down, in which case leave cw_open set so it
         # reopens next launch.
         self.s.setValue('cw_geom', self.saveGeometry())
+        self.s.setValue('cw_layout_ver', self.LAYOUT_VER)
         if not getattr(self.panel, '_shutting_down', False):
             self.s.setValue('cw_open', 'false')
         self.s.sync()
@@ -2176,10 +2248,11 @@ class CWMacros(QWidget):
 
     def _main_tab(self):
         w = QWidget(); lay = QVBoxLayout(w)
+        lay.setContentsMargins(4, 4, 4, 4); lay.setSpacing(4)
         top = QHBoxLayout()
         top.addWidget(QLabel('My Call'))
         self.mycall_edit = QLineEdit(self.s.value('cw_mycall', '') or '')
-        self.mycall_edit.setFixedWidth(84)
+        self.mycall_edit.setFixedWidth(72)
         self.mycall_edit.editingFinished.connect(
             lambda: self.s.setValue('cw_mycall', self.mycall_edit.text().strip().upper()))
         top.addWidget(self.mycall_edit)
@@ -2202,7 +2275,7 @@ class CWMacros(QWidget):
 
         qso = QHBoxLayout()
         qso.addWidget(QLabel('Call'))
-        self.call_entry = QLineEdit(); self.call_entry.setFixedWidth(110); qso.addWidget(self.call_entry)
+        self.call_entry = QLineEdit(); self.call_entry.setFixedWidth(90); qso.addWidget(self.call_entry)
         qso.addWidget(QLabel('RST'))
         self.rst_entry = QLineEdit('599'); self.rst_entry.setFixedWidth(50); qso.addWidget(self.rst_entry)
         qso.addWidget(QLabel('Nr'))
@@ -2212,7 +2285,10 @@ class CWMacros(QWidget):
         lay.addLayout(qso)
 
         self.grid_host = QWidget(); self.grid_lay = QGridLayout(self.grid_host)
-        lay.addWidget(self.grid_host)
+        self.grid_lay.setContentsMargins(0, 0, 0, 0); self.grid_lay.setSpacing(5)
+        grow = QHBoxLayout(); grow.setContentsMargins(0, 0, 0, 0)
+        grow.addWidget(self.grid_host); grow.addStretch(1)     # pack buttons left, keep them narrow
+        lay.addLayout(grow)
         self._rebuild_grid()
 
         self.entry = QLineEdit(); self.entry.setPlaceholderText('Type CW → Enter')
@@ -2224,7 +2300,9 @@ class CWMacros(QWidget):
         note = QLabel('Tags: <MYCALL> <CALL> <RST> <CNTR> <INCR> <DECR> <CLRLOG> · '
                       'prosigns <KN> <AR> <BT> <AS> <SK> <VE>. Edit buttons on the Edit tab '
                       '(or right-click a button).')
-        note.setStyleSheet('color: gray;'); note.setWordWrap(True); lay.addWidget(note)
+        note.setStyleSheet('color: gray;'); note.setWordWrap(True)
+        note.setMaximumWidth(340)        # don't let the long tag list drive the window wide
+        lay.addWidget(note)
         lay.addStretch(1)
         return w
 
@@ -2235,7 +2313,8 @@ class CWMacros(QWidget):
         n = self.rows * self.cols
         self.macros = self._fit(self.macros, n)
         for i in range(n):
-            b = QPushButton(); b.setMinimumHeight(36)
+            b = QPushButton(); b.setMinimumHeight(32)
+            b.setMinimumWidth(78); b.setMaximumWidth(96)
             b.clicked.connect(lambda _=False, i=i: self._on_button(i))
             b.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             # Right-click jumps to the Edit tab and focuses this macro. No modal
@@ -2318,12 +2397,12 @@ class CWMacros(QWidget):
         kgl.addWidget(self.keydev_swap, r, 2)
 
         r += 1
-        kgl.addWidget(QLabel('Adapter sidetone'), r, 0)
+        kgl.addWidget(QLabel('Sidetone'), r, 0)
         self.keydev_st = QSlider(Qt.Orientation.Horizontal); self.keydev_st.setRange(0, 100)
         self.keydev_st.setValue(int(self.s.value('keydev_sidetone', 50) or 50))
         self.keydev_st.sliderReleased.connect(self._on_keyer_sidetone)
         kgl.addWidget(self.keydev_st, r, 1)
-        self.mute_remote = QCheckBox('Mute radio monitor')
+        self.mute_remote = QCheckBox('Mute monitor')
         self.mute_remote.setToolTip('Silence the K3\'s own (laggy) sidetone while a keyer '
                                     'is active, so you hear only the adapter\'s local tone.')
         self.mute_remote.setChecked(self.s.value('keydev_mute_remote', 'true') == 'true')
@@ -2331,7 +2410,7 @@ class CWMacros(QWidget):
         kgl.addWidget(self.mute_remote, r, 2)
 
         r += 1
-        self.testkey_btn = QPushButton('Test Key (send PARIS)')
+        self.testkey_btn = QPushButton('Test Key')
         self.testkey_btn.setToolTip('Sends PARIS as real-time key edges over RemoteRig '
                                     'channel 05, to verify remote keying. The K3 must be '
                                     'in CW mode with break-in (QSK) on to transmit it.')
