@@ -57,7 +57,7 @@ from PyQt6.QtWidgets import (                                      # noqa: E402
 
 # Single source of truth for the app version. The window title shows it, the
 # Server tab shows it, and the build scripts read it from here (see build/).
-__version__ = '0.9.7k'
+__version__ = '0.9.7s'
 
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
@@ -546,7 +546,7 @@ class K3Panel(QWidget):
     # ---------- Radio tab ----------
     def _radio_tab(self):
         w = QWidget()
-        lay = QVBoxLayout(w); lay.setContentsMargins(2, 2, 2, 2); lay.setSpacing(4)
+        lay = QVBoxLayout(w); lay.setContentsMargins(2, 1, 2, 1); lay.setSpacing(2)
         lay.addWidget(self._vfo_group())
         lay.addWidget(self._mode_band_group())
         lay.addWidget(self._meter_gain_group())
@@ -739,11 +739,29 @@ class K3Panel(QWidget):
         self.ptt_btn.setToolTip('Manual transmit (voice PTT mode only). Click or press the '
                                 'space bar to key; again to unkey.')
         self.ptt_btn.clicked.connect(self._on_ptt)
+        # TX meter source. The K3 has ONE shared meter; rapidly switching it
+        # between power and ALC fights a connected CAT client (WSJT-X) over the
+        # radio's single meter selector. Lock it to ALC (to set the WSJT-X drive
+        # level) or Power to stop the switching. Kept inline to save vertical space.
+        self.meter_src = QComboBox()
+        self.meter_src.addItem('Auto', 'auto')
+        self.meter_src.addItem('PWR', 'PWR')
+        self.meter_src.addItem('ALC', 'ALC')
+        self.meter_src.setToolTip('TX meter to read while transmitting. With WSJT-X (or any CAT '
+                                  'client) connected, lock to ALC or Power so k3panel stops '
+                                  'switching the radio\'s shared meter.')
+        self.meter_src.activated.connect(lambda _=0: self._on_meter_src())
         frow = QHBoxLayout()
         frow.addWidget(self.pre_btn); frow.addWidget(self.att_btn)
+        frow.addWidget(QLabel('Mtr')); frow.addWidget(self.meter_src)
         frow.addStretch(1); frow.addWidget(self.ptt_btn)
         grid.addLayout(frow, 4, 0, 1, 2)
         return g
+
+    def _on_meter_src(self):
+        self.settings.setValue('meter_src', self.meter_src.currentData()); self.settings.sync()
+        self._m_state = ''                            # force the poll loop to re-assert TM
+        self._m_settle = 0
 
     def _tx_group(self):
         g = QGroupBox('Transmit')
@@ -1395,6 +1413,7 @@ class K3Panel(QWidget):
         self.mute_btn.setChecked(s.value('muted', 'false') in (True, 'true'))
         self.jitter_spin.setValue(int(s.value('jitter_ms', 60)))
         self._restore_combo(self.lat_combo, s.value('latency', None))
+        self._restore_combo(self.meter_src, s.value('meter_src', 'auto'))
         # bridge
         self.npty_spin.setValue(int(s.value('bridge_ptys', 2)))
         self.tcp_btn.setChecked(s.value('bridge_tcp', 'false') in (True, 'true'))
@@ -1540,6 +1559,9 @@ class K3Panel(QWidget):
             if hz is not None:
                 self._set_bw_combo(self.bw_box, hz)
                 self.radio.send(f'BW{hz // 10:04d};')
+        # The radio moves its passband center (and CW pitch) when the mode changes;
+        # re-read them so the displayed center isn't left stale (e.g. Data->CW).
+        QTimer.singleShot(350, lambda: [self.radio.send('IS;'), self.radio.send('CW;')])
 
     def _apply_b_mode(self, code, default_bw=True):
         """Set VFO B mode (MD$); see _apply_a_mode for default_bw."""
@@ -2053,6 +2075,13 @@ class K3Panel(QWidget):
             if self._m_settle > 0:                 # just switched TM; reply is ambiguous
                 return
             bars = int(val[:2])
+            # Diagnostic: log the RAW bar-graph the radio reports vs the meter it's
+            # under, throttled, so we can tell a real power drop (power bars really
+            # fall) from a display/routing artifact (bars steady but watts wrong).
+            now_t = time.monotonic()
+            if now_t >= getattr(self, '_meter_log_t', 0):
+                self._meter_log_t = now_t + 0.5
+                self.status.setText(f'TX meter: TM={self._m_state} raw_bars={bars}')
             if self._m_state == 'ALC':             # ALC bargraph (K3: 0-7)
                 self.alc_meter.setValue(min(7, bars)); self.alc_meter.setFormat(f'ALC {bars}/7')
             else:                                  # forward power -> estimated watts
@@ -2100,7 +2129,14 @@ class K3Panel(QWidget):
         self.radio.send('TQ;')                       # track real TX/RX (covers CW, VOX)
         tx = self.radio.ptt or getattr(self.radio.link, 'tx_tune', False) or self._tq_tx
         if not tx:
-            if self._was_tx:                         # just dropped to RX: clear TX meters
+            # Require a few consecutive RX reads before declaring RX and clearing
+            # the meters. A connected CAT client (WSJT-X) floods the link, so the
+            # TQ;/BG; replies can arrive late and make a single poll LOOK like RX --
+            # without this hysteresis the meters flick to zero mid-transmission.
+            self._rx_confirm = getattr(self, '_rx_confirm', 0) + 1
+            if self._was_tx and self._rx_confirm < 3:
+                return                               # transient: hold the meters
+            if self._was_tx:                         # confirmed RX: clear TX meters
                 self._was_tx = False
                 self._pwr_bars = 0
                 for m, f in ((self.pwr_meter, 'PWR —'), (self.alc_meter, 'ALC —'),
@@ -2108,27 +2144,46 @@ class K3Panel(QWidget):
                     m.setValue(0); m.setFormat(f)
             self.radio.send('SM;')
             return
-        if not self._was_tx:                         # entering TX: start on power
+        self._rx_confirm = 0                          # still transmitting
+        now = time.monotonic()
+        mode = self.meter_src.currentData() if hasattr(self, 'meter_src') else 'auto'
+        if not self._was_tx:                         # entering TX
             self._was_tx = True
             self._pwr_bars = 0                        # don't trust SWR until power is up
-            self._tx_start = time.monotonic()        # settle window for SWR
-            self.radio.send('TM0;')                   # start on the power meter
-            self._m_state = 'PWR'; self._m_settle = 3; self._m_dwell = 12
-            return                                    # let TM0 settle before reading
-        # Dwell on one meter for several ticks; ignore BG for `settle` ticks after
-        # a TM switch so a slow remote reply can't be routed to the wrong meter.
+            self._tx_start = now                      # settle window for SWR
+            start = 'ALC' if mode == 'ALC' else 'PWR'
+            self.radio.send('TM1;' if start == 'ALC' else 'TM0;')
+            self._m_state = start; self._m_settle = 3; self._m_dwell = 12
+            self._m_reassert = now + 2.0
+            return                                    # let TM settle before reading
         if self._m_settle > 0:
             self._m_settle -= 1
-        self._m_dwell -= 1
-        if self._m_settle == 0:                       # TM has settled: read it
+        if mode == 'auto':
+            # Share the one meter between power and ALC by dwelling on each in turn.
+            self._m_dwell -= 1
+            if self._m_settle == 0:
+                self.radio.send('BG;')
+                if self._m_state == 'PWR':
+                    self.radio.send('SW;')            # SWR is under TM0 (SWR/RF)
+            if self._m_dwell <= 0:                    # swap meters
+                if self._m_state == 'PWR':
+                    self.radio.send('TM1;'); self._m_state = 'ALC'; self._m_settle = 3; self._m_dwell = 6
+                else:
+                    self.radio.send('TM0;'); self._m_state = 'PWR'; self._m_settle = 3; self._m_dwell = 12
+            return
+        # Locked to one meter: never switch. Re-assert TM only every ~2 s (so we
+        # don't flood the shared CAT link while a client polls), then just read BG.
+        want = 'ALC' if mode == 'ALC' else 'PWR'
+        if self._m_state != want or now >= getattr(self, '_m_reassert', 0):
+            self._m_state = want
+            self._m_reassert = now + 2.0
+            self._m_settle = 2
+            self.radio.send('TM1;' if want == 'ALC' else 'TM0;')
+            return
+        if self._m_settle == 0:
             self.radio.send('BG;')
-            if self._m_state == 'PWR':
-                self.radio.send('SW;')                # SWR is under TM0 (SWR/RF)
-        if self._m_dwell <= 0:                        # swap meters
-            if self._m_state == 'PWR':
-                self.radio.send('TM1;'); self._m_state = 'ALC'; self._m_settle = 3; self._m_dwell = 6
-            else:
-                self.radio.send('TM0;'); self._m_state = 'PWR'; self._m_settle = 3; self._m_dwell = 12
+            if want == 'PWR':
+                self.radio.send('SW;')
 
     def closeEvent(self, ev):
         self._shutting_down = True                 # keep cw_open as-is through shutdown
@@ -2761,6 +2816,11 @@ def resource_path(name):
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName('k3panel')
+    # Tighten group-box vertical overhead so the whole window fits shorter screens
+    # (the Radio tab stacks five groups; the default title margins add up).
+    app.setStyleSheet(
+        'QGroupBox { margin-top: 7px; padding-top: 4px; }'
+        'QGroupBox::title { subcontrol-origin: margin; subcontrol-position: top left; left: 7px; }')
     icon = QIcon(resource_path('k3panel.png'))
     if not icon.isNull():
         app.setWindowIcon(icon)

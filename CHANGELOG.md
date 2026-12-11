@@ -5,6 +5,104 @@ MAJOR.MINOR.PATCH. The running version is shown in the window title and on the
 Server tab, and is the single source in `k3panel.py` (`__version__`) that the
 build scripts read.
 
+## [0.9.7s] - 2026-12-11
+
+Fixed
+- **Garbled/undecodable TX audio for digital modes (FT8).** The mic input was
+  resampled to 8 kHz block-by-block, leaving a small discontinuity at every ~20 ms
+  callback boundary (~50/s). Inaudible on voice, but it adds spurious sidebands that
+  wreck FT8/data decoding regardless of drive level — the likely reason a signal
+  that keyed the radio (ALC responding) still produced no decodes. Resampling is now
+  continuous (phase carried across callbacks), verified to render a pure tone with
+  essentially no block-edge spurs.
+- **Passband center / CW pitch not refreshing on a mode change** (Data->CW left the
+  center at 1500 Hz). k3panel now re-reads IS and CW after a mode change.
+
+## [0.9.7r] - 2026-12-11
+
+Fixed
+- **CoreAudio `PaMacCore err=-50` on the mic input, and the TX-audio problems that
+  came with it.** k3panel could request a sample rate the shared input device
+  (BlackHole, already driven by WSJT-X) wasn't at, forcing a rate change that
+  CoreAudio rejects with -50 — which can break or glitch the TX-audio capture and
+  produce a bad/absent signal (no decodes). k3panel now opens the mic input at the
+  device's CURRENT nominal rate and resamples to 8 kHz, never forcing a rate
+  change. Resampling also handles non-multiple rates (e.g. 44100) and preserves the
+  audio level better than the previous integer decimation.
+
+## [0.9.7q] - 2026-12-11
+
+Changed
+- **Shorter window** so the bottom status line fits on smaller screens: the TX
+  meter selector moved inline with Preamp/Atten/PTT (no longer its own row),
+  group-box title spacing tightened app-wide, and the Radio-tab spacing reduced.
+  Overall window height dropped ~65 px.
+
+Fixed
+- **Meters flicking to zero mid-transmission while WSJT-X is connected.** The
+  transmit-state poll (`TQ;`) can arrive late under a CAT client's traffic, so a
+  single poll looked like "receive" and zeroed the meters. Transmit detection is
+  now sticky — it requires several consecutive receive reads before clearing, so a
+  transient dropout holds the meters instead of zeroing them.
+
+## [0.9.7p] - 2026-12-11
+
+Added
+- **TX meter source selector** (Radio tab, Meters/Gain): Auto / Power / ALC. The
+  K3 has a single shared meter, and k3panel's automatic switching between power and
+  ALC fights a connected CAT client (WSJT-X) over the radio's one meter selector —
+  which made both read wrong and left no usable ALC for setting the WSJT-X drive
+  level. Lock the meter to **ALC** (to set drive) or **Power**: k3panel then stops
+  switching and just reads that one meter (re-asserting it only every ~2 s), so the
+  reading is stable even with WSJT-X connected. Auto remains the default for normal
+  (non-WSJT-X) operation. Selection is remembered.
+
+Changed
+- Reverted the per-read TM re-assert from 0.9.7o (it added CAT traffic without
+  solving the contention); the meter-source lock is the proper fix.
+
+## [0.9.7o] - 2026-12-11
+
+Fixed
+- **Power meter reading wrong (collapsing to ~1 bar) while WSJT-X is connected.**
+  The K3 has one global meter selector (TM); WSJT-X (via Hamlib) reads the K3's
+  meter too and moves TM, so k3panel would sample the wrong bar graph and show a
+  bogus low power. (The RF was never affected — it's a shared-meter readback
+  collision.) k3panel now re-asserts its meter mode immediately before every read,
+  so the bar graph reports forward power even when another CAT client is polling.
+  The raw-bars diagnostic from 0.9.7n remains for confirmation.
+
+## [0.9.7n] - 2026-12-11
+
+Added
+- **Power-meter diagnostic**: while transmitting, the status line shows the RAW
+  bar-graph value the radio reports and which meter it's under
+  (`TX meter: TM=PWR raw_bars=N`), to tell a real power drop from a display/routing
+  artifact in the app's watts estimate.
+
+## [0.9.7m] - 2026-12-11
+
+Added
+- **TX audio diagnostic**: once per second while keyed, the status line reports
+  `TX audio: incb=…/s captured=…/s sent_mic=…/s silence=…/s qlen=…` — input
+  callbacks from the sound card, mic frames captured, real-audio vs silence frames
+  sent, and the queue depth. This localizes a drive/ALC collapse to either the
+  capture side (device not delivering) or confirms the audio is being sent (pointing
+  at the radio/RRC side).
+
+## [0.9.7l] - 2026-12-11
+
+Fixed
+- **WSJT-X / data TX power collapsing after the first second** (brief full power,
+  then dropping to a fraction for the rest of the transmission). Regression from
+  the 12 kHz-codec audio rework: the mic/TX input was opened at 8 kHz, which on
+  macOS forced a shared virtual device (BlackHole, driven by WSJT-X at 48 kHz) to
+  a conflicting rate — the device clock then went unstable and starved the TX
+  audio. The mic input now opens at the device's native rate (preferring a clean
+  multiple of 8 kHz, typically 48 kHz) and decimates to 8 kHz internally, so it no
+  longer fights WSJT-X for the device. The chosen input/output rates are now shown
+  in the audio log.
+
 ## [0.9.7k] - 2026-12-10
 
 Changed

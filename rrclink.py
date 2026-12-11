@@ -238,6 +238,11 @@ class RrcLink:
         self.tx_seq = random.randint(0, 0xffff)
         self.tx_ts = 0
         self.mic_queue = queue.Queue(maxsize=50)    # 320-byte frames from the mic
+        self._tx_pushed = 0      # TX diag: mic frames captured from the sound card
+        self._tx_mic = 0         # TX diag: real-audio frames sent this window
+        self._tx_sil = 0         # TX diag: silence frames sent this window (starvation)
+        self._tx_incb = 0        # TX diag: input callbacks seen this window
+        self._tx_log_t = 0.0
         self.cw_seq = 0
         self.t0 = time.monotonic()
         self.cw_wpm = 20     # keyer speed used in the channel-05 keying fields
@@ -536,6 +541,7 @@ class RrcLink:
 
     def push_mic(self, pcm320):
         """Queue one 20 ms frame (160 int16 LE) of mic audio for transmission."""
+        self._tx_pushed += 1
         try:
             self.mic_queue.put_nowait(pcm320)
         except queue.Full:
@@ -659,11 +665,23 @@ class RrcLink:
                         if self.ptt:
                             try:
                                 pcm = self.mic_queue.get_nowait()
+                                self._tx_mic += 1
                             except queue.Empty:
                                 pcm = silence
+                                self._tx_sil += 1
                             self._send_rtp(pcm)
                         elif frames % 50 == 0:
                             self._send_rtp(silence)
+                    # TX audio diagnostic: once/second while keyed, report whether
+                    # we're capturing from the sound card and sending real audio or
+                    # starving (silence). Lets us localize a power/ALC collapse.
+                    if self.ptt and now >= self._tx_log_t:
+                        if self._tx_log_t:
+                            self.log(f'TX audio: incb={self._tx_incb}/s captured={self._tx_pushed}/s '
+                                     f'sent_mic={self._tx_mic}/s silence={self._tx_sil}/s '
+                                     f'qlen={self.mic_queue.qsize()}')
+                        self._tx_log_t = now + 1.0
+                        self._tx_incb = self._tx_pushed = self._tx_mic = self._tx_sil = 0
                     if now >= next_keepalive:
                         next_keepalive = now + 30
                         self._sip_send(b'\r\n\r\n')
@@ -842,12 +860,30 @@ class AudioIO:
         except Exception:
             self.out_dev_rate = 48000
         self.out_ratio = max(1, self.out_dev_rate // self.src_rate)
-        self.in_dev_rate = RATE
+        # Open the mic input at the device's CURRENT nominal rate and RESAMPLE to
+        # 8 kHz -- never request a rate the device isn't already at. Forcing a rate
+        # change on a shared virtual device (BlackHole, which WSJT-X is already
+        # driving) makes CoreAudio throw a parameter error (PaMacCore err=-50) and
+        # can break the TX-audio capture, which shows up as a bad/absent signal
+        # (no decodes) even though frames look like they're flowing. Resampling
+        # (not integer decimation) also handles non-multiple rates like 44100.
+        self.in_dev_rate = 48000
         try:
-            sd.check_input_settings(samplerate=RATE, channels=1, dtype='int16', device=in_device)
+            dsr = int(round(sd.query_devices(
+                in_device if in_device is not None else sd.default.device[0])['default_samplerate']))
+            if dsr > 0:
+                self.in_dev_rate = dsr
         except Exception:
-            self.in_dev_rate = 48000
-        self.in_ratio = max(1, self.in_dev_rate // RATE)
+            pass
+        for c in (self.in_dev_rate, 48000, RATE):      # fall back only if the nominal won't open
+            try:
+                sd.check_input_settings(samplerate=c, channels=1, dtype='int16', device=in_device)
+                self.in_dev_rate = c
+                break
+            except Exception:
+                continue
+        self.in_ratio = max(1, self.in_dev_rate // RATE)   # kept for reference/logging
+        self.in_block = max(1, int(round(self.in_dev_rate * FRAME / RATE)))   # ~20 ms of input
         link.mic_level = 0                           # 0-100, peak of captured mic audio
         # record + report the devices actually in use (so the UI can show them)
         self.out_name = '?'
@@ -857,9 +893,9 @@ class AudioIO:
             oo = sd.query_devices(out_device if out_device is not None else sd.default.device[1])
             self.out_name = oo['name']
             self.in_name = ii['name']
-            log(f'Audio out: {oo["name"]}')
+            log(f'Audio out: {oo["name"]} @ {self.out_dev_rate} Hz')
             if mic:
-                log(f'Audio in:  {ii["name"]}')
+                log(f'Audio in:  {ii["name"]} @ {self.in_dev_rate} Hz (mic/TX)')
         except Exception:
             pass
         self.pending = np.zeros(0, dtype=np.int16)
@@ -873,9 +909,11 @@ class AudioIO:
         self.inp = None
         if mic:
             self.mic_acc = np.zeros(0, dtype=np.int16)
+            self._rs_buf = np.zeros(0, dtype=np.float32)  # continuous mic resampler state
+            self._rs_pos = 0.0
             try:
                 self.inp = sd.InputStream(samplerate=self.in_dev_rate, channels=1, dtype='int16',
-                                          blocksize=FRAME * self.in_ratio, device=in_device, callback=self._in_cb)
+                                          blocksize=self.in_block, device=in_device, callback=self._in_cb)
                 self.inp.start()
             except Exception as e:
                 log(f'Mic input could NOT be opened: {e}')
@@ -947,6 +985,34 @@ class AudioIO:
             x = np.clip(x.astype(np.float32) * self.play_gain, -32768, 32767).astype(np.int16)
         outdata[:, 0] = x
 
+    def _resample_mic(self, x):
+        """Continuous linear resampler, device rate -> 8 kHz, that carries phase
+        across callbacks. Per-block resampling leaves a discontinuity at every
+        block edge (~50/s) which is inaudible on voice but adds spurious sidebands
+        that wreck FT8/data decodability. This keeps the stream seamless."""
+        np = self.np
+        ratio = self.in_dev_rate / float(RATE)               # input samples per output sample
+        buf = np.concatenate([self._rs_buf, x.astype(np.float32)])
+        n = len(buf)
+        if n < 2:
+            self._rs_buf = buf
+            return np.zeros(0, dtype=np.int16)
+        start = self._rs_pos
+        count = int(np.floor((n - 1 - start) / ratio)) + 1
+        if count <= 0:
+            self._rs_buf = buf
+            return np.zeros(0, dtype=np.int16)
+        pos = start + ratio * np.arange(count)
+        i = pos.astype(np.int64)
+        f = pos - i
+        y = (buf[i] * (1.0 - f) + buf[np.minimum(i + 1, n - 1)] * f)
+        y = np.clip(y, -32768, 32767).astype(np.int16)
+        next_pos = start + ratio * count
+        keep = int(np.floor(next_pos))
+        self._rs_buf = buf[keep:]                             # retain the unconsumed tail
+        self._rs_pos = next_pos - keep
+        return y
+
     def _in_cb(self, indata, frames, t, status):
         np = self.np
         # apply software mic gain (with hard clipping), then track the post-gain level
@@ -956,9 +1022,10 @@ class AudioIO:
         self.link.mic_level = min(100, peak * 100 // 32768)
         if not self.link.ptt:
             return
+        self.link._tx_incb += 1                              # TX diag: callbacks while keyed
         x = samples
-        if self.in_ratio > 1:                               # crude decimation (box average) -> 8 kHz
-            x = x[:len(x) // self.in_ratio * self.in_ratio].reshape(-1, self.in_ratio).mean(axis=1).astype(np.int16)
+        if self.in_dev_rate != RATE:                         # resample device rate -> 8 kHz
+            x = self._resample_mic(x)
         self.mic_acc = np.concatenate([self.mic_acc, x])
         while len(self.mic_acc) >= FRAME:
             self.link.push_mic(self.mic_acc[:FRAME].astype('<i2').tobytes())
