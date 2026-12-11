@@ -5,6 +5,31 @@ MAJOR.MINOR.PATCH. The running version is shown in the window title and on the
 Server tab, and is the single source in `k3panel.py` (`__version__`) that the
 build scripts read.
 
+## [0.9.8] - 2026-12-11
+
+Fixed
+- **FT8 / data transmit produced RF but nothing decodable (no PSK Reporter
+  spots).** This was a regression introduced in the 0.9.x line: on every
+  non-CW mode change k3panel sent the K3 `VX0;` (VOX off). On a RemoteRig data
+  setup the K3's data VOX is what lets the incoming audio key and modulate the
+  transmitter, so forcing it off left the rig keying with no audio reaching the
+  modulator — carrier/RF went out, but WSJT-X could not be decoded anywhere.
+  v0.5.0 transmitted FT8 correctly because it never sent any VX command.
+  k3panel now manages VX **only for CW** (VX1 = hit-the-key, VX0 = use PTT) and
+  leaves the radio's VOX untouched for voice and data, restoring v0.5.0
+  behavior. k3panel's own software VOX still asserts PTT for voice as before.
+
+## [0.9.7t] - 2026-12-11
+
+Fixed
+- **Can't capture WSJT-X audio from a multi-channel input (BlackHole 16ch).**
+  k3panel opened the mic input as a single channel; asking for 1 channel of a
+  16-channel device is what CoreAudio rejects with err=-50, leaving the capture
+  near-silent (~2% mic level) even though the device itself works fine (Audacity
+  records from it). k3panel now opens the input with the device's full channel
+  count and picks whichever of the first channels actually carries audio, so a
+  stereo/mono source on any channel is captured.
+
 ## [0.9.7s] - 2026-12-11
 
 Fixed

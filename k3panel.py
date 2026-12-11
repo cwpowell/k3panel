@@ -57,7 +57,7 @@ from PyQt6.QtWidgets import (                                      # noqa: E402
 
 # Single source of truth for the app version. The window title shows it, the
 # Server tab shows it, and the build scripts read it from here (see build/).
-__version__ = '0.9.7s'
+__version__ = '0.9.8'
 
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
@@ -1522,12 +1522,18 @@ class K3Panel(QWidget):
         # where PTT is how you make RF: with the radio's VOX off, keying alone gives
         # only sidetone/ALC, and holding PTT is what puts RF out.
         self.ptt_btn.setEnabled((not vox) and self.radio.connected)
-        # Drive the K3's own VOX (VX). In CW, VOX = "hit-the-key transmit"; with it
-        # off you need PTT for RF. Voice VOX is handled locally (software VOX asserts
-        # PTT), so the radio's VOX is left off except for CW+VOX.
-        if self.radio.connected:
-            cw = (self._keying_class() == 'cw')
-            self.radio.send('VX1;' if (vox and cw) else 'VX0;')
+        # Drive the K3's own VOX (VX) ONLY for CW, where VOX = "hit-the-key
+        # transmit" and VOX-off means PTT is needed for RF.
+        #
+        # For voice/data we must NOT touch the radio's VOX. Forcing VX0 here was a
+        # regression (0.9.x) that broke data/FT8 transmit: on a RemoteRig data
+        # setup the K3's data VOX is what lets the incoming audio key and modulate
+        # the transmitter, so turning it off left the radio keying with no audio
+        # getting to the modulator -- RF out, but nothing decodable. v0.5.0 never
+        # sent VX and transmitted fine; this restores that. (k3panel's own software
+        # VOX still asserts PTT locally when the operator picks VOX for voice.)
+        if self.radio.connected and self._keying_class() == 'cw':
+            self.radio.send('VX1;' if vox else 'VX0;')
 
     # Default per-mode bandwidths, matching the radio's own behaviour on a
     # mode change: CW 500 Hz, SSB 2700 Hz, DATA 3000 Hz. AM/FM are left as-is.

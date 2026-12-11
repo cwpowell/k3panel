@@ -911,9 +911,22 @@ class AudioIO:
             self.mic_acc = np.zeros(0, dtype=np.int16)
             self._rs_buf = np.zeros(0, dtype=np.float32)  # continuous mic resampler state
             self._rs_pos = 0.0
+            # Open the input with the device's FULL channel count, not a single
+            # channel. Asking for 1 channel of a multi-channel device (e.g.
+            # BlackHole 16ch, which WSJT-X feeds) is what CoreAudio rejects with
+            # err=-50, leaving the capture near-silent (~2% mic). _in_cb then picks
+            # whichever of the first channels actually carries audio.
+            self.in_channels = 1
             try:
-                self.inp = sd.InputStream(samplerate=self.in_dev_rate, channels=1, dtype='int16',
-                                          blocksize=self.in_block, device=in_device, callback=self._in_cb)
+                mic_ch = int(sd.query_devices(
+                    in_device if in_device is not None else sd.default.device[0])['max_input_channels'])
+                self.in_channels = max(1, min(mic_ch, 16))
+            except Exception:
+                pass
+            try:
+                self.inp = sd.InputStream(samplerate=self.in_dev_rate, channels=self.in_channels,
+                                          dtype='int16', blocksize=self.in_block,
+                                          device=in_device, callback=self._in_cb)
                 self.inp.start()
             except Exception as e:
                 log(f'Mic input could NOT be opened: {e}')
@@ -1015,9 +1028,17 @@ class AudioIO:
 
     def _in_cb(self, indata, frames, t, status):
         np = self.np
+        # Pick the channel that actually carries audio. On a multi-channel device
+        # (BlackHole 16ch) a stereo/mono source may land on channel 0, 1, or a pair;
+        # choose the loudest of the first two so we don't read a silent channel.
+        if indata.ndim > 1 and indata.shape[1] >= 2:
+            c0, c1 = indata[:, 0], indata[:, 1]
+            ch = c0 if np.abs(c0).max() >= np.abs(c1).max() else c1
+        else:
+            ch = indata[:, 0]
         # apply software mic gain (with hard clipping), then track the post-gain level
         g = getattr(self.link, 'mic_gain', 1.0)
-        samples = np.clip(indata[:, 0].astype(np.float32) * g, -32768, 32767).astype(np.int16)
+        samples = np.clip(ch.astype(np.float32) * g, -32768, 32767).astype(np.int16)
         peak = int(np.abs(samples.astype(np.int32)).max()) if frames else 0
         self.link.mic_level = min(100, peak * 100 // 32768)
         if not self.link.ptt:
