@@ -57,7 +57,7 @@ from PyQt6.QtWidgets import (                                      # noqa: E402
 
 # Single source of truth for the app version. The window title shows it, the
 # Server tab shows it, and the build scripts read it from here (see build/).
-__version__ = '0.9.8'
+__version__ = '0.9.9'
 
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
@@ -441,6 +441,9 @@ class K3Panel(QWidget):
         self._saved_ml = None                      # K3 monitor level saved while muted
         self._shutting_down = False                # app close vs. CW-window close
         self._cur_mode_class = None                # 'cw'/'ssb'/'data'/'amfm' for keying
+        self._mode_a_want = None                   # mode we asked VFO A to be (verify/retry)
+        self._mode_a_tries = 0                     # re-assert attempts left if it won't take
+        self._resyncing = False                    # guard: Resync in progress (teardown->re-INVITE)
         try:
             self._cw_wpm = int(self.settings.value('cw_wpm', 26))   # keyer speed, persisted
         except (ValueError, TypeError):
@@ -1559,6 +1562,13 @@ class K3Panel(QWidget):
         self._set_combo(self.mode_box, int(code) if str(code).isdigit() else code)
         self.radio.params['MD'] = str(code)
         self._apply_keying_for_mode()
+        # Remember the mode we asked for so the MD reply can confirm it actually
+        # took. On a high-latency remote link (or back-to-back with the BW set
+        # that follows) the K3 sometimes drops the MD set, which showed up as the
+        # mode "sliding back" to the previous one when the re-query returned the
+        # old value. on_param() re-asserts MD a few times until the radio agrees.
+        self._mode_a_want = str(code)
+        self._mode_a_tries = 4
         self._after_change(f'MD{code};')
         if default_bw:
             hz = self._default_bw_hz(code)
@@ -1918,16 +1928,36 @@ class K3Panel(QWidget):
         the box and only a new INVITE restarts it clean."""
         if not self.radio.connected:
             self.status.setText('Connect first to resync audio.'); return
+        if self._resyncing:
+            return                                   # already in progress; ignore a second click
         host = self.ip_edit.text().strip()
         pw = self.pw_edit.text()
         ports = self._parse_ports(self.port_edit.text())
         if ports is None or not host:
             self.status.setText('Resync needs the Server-tab IP and port.'); return
+        self._resyncing = True
         if self.audio:
             self.audio.close(); self.audio = None
         self.radio.set_codec(self.codec_box.currentData())
+        # Hang up FIRST (clean SIP BYE), then pause before the new INVITE. Doing
+        # the teardown and the re-INVITE in one breath (the old behaviour) left
+        # the RRC box still releasing the previous call when the new INVITE
+        # arrived, so it never answered -- the symptom was "disconnects and won't
+        # reconnect without restarting". The box needs a moment between BYE and
+        # the next INVITE; giving it one makes resync reconnect reliably.
+        self.status.setText('Resyncing: hanging up…')
+        self.radio.close()                           # BYE + release local sockets, link=None
+        QTimer.singleShot(1500, self._resync_reconnect)
+
+    def _resync_reconnect(self):
+        self._resyncing = False
+        host = self.ip_edit.text().strip()
+        pw = self.pw_edit.text()
+        ports = self._parse_ports(self.port_edit.text())
+        if ports is None or not host:
+            self.status.setText('Resync needs the Server-tab IP and port.'); return
         self.status.setText('Resyncing audio (new session)…')
-        self.radio.connect_radio(host, pw, ports)   # closes old link, fresh INVITE
+        self.radio.connect_radio(host, pw, ports)    # fresh INVITE on a clean link
 
     # ---------- actions ----------
     def toggle_connect(self):
@@ -1995,6 +2025,21 @@ class K3Panel(QWidget):
         elif base == 'FB':
             self.vfob.set_hz(int(val)) if val.isdigit() else None
         elif base == 'MD':
+            # Verify a mode change actually took. If we asked VFO A for a mode and
+            # the radio reports a different one, re-assert it (a few times) rather
+            # than letting the display snap back to the old mode. Clear the intent
+            # once the radio agrees or the retries run out, so we never fight a
+            # mode the operator sets at the rig.
+            want = self._mode_a_want
+            if want is not None and val[:1] != want:
+                if self._mode_a_tries > 0:
+                    self._mode_a_tries -= 1
+                    QTimer.singleShot(250, lambda w=want: (
+                        self.radio.send(f'MD{w};'), self.radio.send('MD;')))
+                    return                         # don't display the stale mode; wait for confirm
+                self._mode_a_want = None           # gave up: show the radio's real mode
+            elif want is not None:
+                self._mode_a_want = None           # confirmed
             self._set_combo(self.mode_box, int(val) if val.isdigit() else None)
             self._apply_keying_for_mode()          # CW -> VOX, SSB -> PTT, etc.
         elif base == 'MD$':
@@ -2081,13 +2126,6 @@ class K3Panel(QWidget):
             if self._m_settle > 0:                 # just switched TM; reply is ambiguous
                 return
             bars = int(val[:2])
-            # Diagnostic: log the RAW bar-graph the radio reports vs the meter it's
-            # under, throttled, so we can tell a real power drop (power bars really
-            # fall) from a display/routing artifact (bars steady but watts wrong).
-            now_t = time.monotonic()
-            if now_t >= getattr(self, '_meter_log_t', 0):
-                self._meter_log_t = now_t + 0.5
-                self.status.setText(f'TX meter: TM={self._m_state} raw_bars={bars}')
             if self._m_state == 'ALC':             # ALC bargraph (K3: 0-7)
                 self.alc_meter.setValue(min(7, bars)); self.alc_meter.setFormat(f'ALC {bars}/7')
             else:                                  # forward power -> estimated watts

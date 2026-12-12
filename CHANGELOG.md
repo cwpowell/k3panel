@@ -5,6 +5,29 @@ MAJOR.MINOR.PATCH. The running version is shown in the window title and on the
 Server tab, and is the single source in `k3panel.py` (`__version__`) that the
 build scripts read.
 
+## [0.9.9] - 2026-12-13
+
+Fixed
+- **Mode change on VFO A would "slide back" to the previous mode** (e.g. CW ->
+  LSB on 40 m: bandwidth changed but the mode snapped back to CW). On a
+  high-latency remote link — and when the default-bandwidth set follows right
+  behind it — the K3 sometimes dropped the `MD` set, and the confirming
+  re-query then returned the old mode. The mode change is now verified against
+  the radio's `MD` reply and re-asserted a few times until the radio agrees, so
+  a direct mode change takes without needing the set-on-VFO-B-then-swap
+  workaround. The retry never fights a mode set at the rig itself.
+- **Resync button disconnected and wouldn't reconnect without restarting the
+  app.** Resync tore down the RemoteRig session and issued the new INVITE in the
+  same instant, so the RRC box — still releasing the previous call — never
+  answered. Resync now hangs up cleanly (SIP BYE), pauses ~1.5 s for the box to
+  release the call, then issues a fresh INVITE, and ignores a second click while
+  one is already in progress. Reconnect is reliable again.
+
+Removed
+- The `TX meter: TM=… raw_bars=…` diagnostic readout in the status bar. It was a
+  test-mode addition for chasing the power-meter behaviour and is no longer
+  needed; the Meters/Gain PWR and ALC bars are unaffected.
+
 ## [0.9.8] - 2026-12-11
 
 Fixed
