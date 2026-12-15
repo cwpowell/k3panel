@@ -5,6 +5,19 @@ MAJOR.MINOR.PATCH. The running version is shown in the window title and on the
 Server tab, and is the single source in `k3panel.py` (`__version__`) that the
 build scripts read.
 
+## [0.9.9a] - 2026-12-14
+
+Added
+- **Speech compression (CP) is now turned off automatically in DATA (and CW),
+  and restored when you return to SSB/AM-FM.** Compression on a digital signal
+  only distorts and widens it, so entering a data mode forces `CP0`; the SSB
+  value you had is saved on the way out and put back when you switch back.
+- **Transmit controls are now remembered per mode.** Mic gain (MG) and TX audio
+  gain are saved separately for each mode class and restored on a mode change,
+  so the low drive you set for FT8 in DATA and the higher level you use for
+  voice in SSB each come back where you left them instead of carrying over and
+  over- or under-driving the other mode. Values persist across sessions.
+
 ## [0.9.9] - 2026-12-13
 
 Fixed

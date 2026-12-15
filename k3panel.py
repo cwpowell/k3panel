@@ -57,7 +57,7 @@ from PyQt6.QtWidgets import (                                      # noqa: E402
 
 # Single source of truth for the app version. The window title shows it, the
 # Server tab shows it, and the build scripts read it from here (see build/).
-__version__ = '0.9.9'
+__version__ = '0.9.9a'
 
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
@@ -994,12 +994,12 @@ class K3Panel(QWidget):
         self.cmp = QSlider(Qt.Orientation.Horizontal); self.cmp.setRange(0, 40)
         self.cmp_lbl = QLabel('—')
         self.cmp.valueChanged.connect(lambda v: self.cmp_lbl.setText(str(v)))
-        self.cmp.sliderReleased.connect(lambda: self.radio.send(f'CP{self.cmp.value():03d};'))
+        self.cmp.sliderReleased.connect(self._on_cmp_released)
         cgl.addWidget(QLabel('Compression (CP)'), 0, 0); cgl.addWidget(self.cmp, 0, 1); cgl.addWidget(self.cmp_lbl, 0, 2)
         self.mic = QSlider(Qt.Orientation.Horizontal); self.mic.setRange(0, 60)
         self.mic_lbl = QLabel('—')
         self.mic.valueChanged.connect(lambda v: self.mic_lbl.setText(str(v)))
-        self.mic.sliderReleased.connect(lambda: self.radio.send(f'MG{self.mic.value():03d};'))
+        self.mic.sliderReleased.connect(self._on_mic_released)
         cgl.addWidget(QLabel('Mic gain (MG)'), 1, 0); cgl.addWidget(self.mic, 1, 1); cgl.addWidget(self.mic_lbl, 1, 2)
         lay.addWidget(cg)
 
@@ -1614,7 +1614,9 @@ class K3Panel(QWidget):
             # do NOT drop transmit — that would cut a burst just started.
             self._update_send_mode_ui(self.send_mode_btn.isChecked())
             return
+        self._persist_tx_for_mode(self._cur_mode_class)   # save the outgoing mode's TX controls
         self._cur_mode_class = cls
+        self._restore_tx_for_mode(cls)                     # recall this mode's TX controls (CP off for DATA)
         pref = self.settings.value(f'key_{cls}', 'vox' if cls == 'cw' else 'ptt')
         vox = (pref == 'vox')
         self._drop_tx()                            # mode changed: start from RX
@@ -1657,6 +1659,73 @@ class K3Panel(QWidget):
         self.swmic_lbl.setText(f'{v}%')
         if self.radio.link:
             self.radio.link.mic_gain = v / 100.0
+        self._remember_tx_setting('swmic', v)
+
+    def _on_mic_released(self):
+        v = self.mic.value()
+        self.radio.send(f'MG{v:03d};')
+        self._remember_tx_setting('mg', v)
+
+    def _on_cmp_released(self):
+        v = self.cmp.value()
+        self.radio.send(f'CP{v:03d};')
+        self._remember_tx_setting('cp', v)
+
+    def _remember_tx_setting(self, key, value):
+        """Persist a transmit control (mic gain, TX audio gain, compression) under
+        the CURRENT mode class, so each mode keeps its own value. No-op until a
+        mode class is known (i.e. connected and VFO A mode read)."""
+        cls = self._cur_mode_class
+        if cls:
+            self.settings.setValue(f'{key}_{cls}', int(value)); self.settings.sync()
+
+    def _persist_tx_for_mode(self, cls):
+        """Snapshot the TX controls as they stand now under the mode class we are
+        LEAVING, so returning to that mode restores what was showing."""
+        if not cls:
+            return
+        self.settings.setValue(f'mg_{cls}', self.mic.value())
+        self.settings.setValue(f'swmic_{cls}', self.swmic.value())
+        self.settings.setValue(f'cp_{cls}', self.cmp.value())
+        self.settings.sync()
+
+    def _restore_tx_for_mode(self, cls):
+        """Recall the TX controls for the mode class we are ENTERING. Speech
+        compression is forced OFF for DATA (and CW, which doesn't use the mic) --
+        compression on a digital signal only distorts and widens it -- and the
+        saved value is restored for SSB/AM-FM. Mic gain and TX audio gain are
+        restored to this mode's remembered values when we have them."""
+        if not self.radio.connected:
+            return
+        mg = self.settings.value(f'mg_{cls}', None)
+        if mg is not None:
+            try:
+                v = max(0, min(60, int(mg)))
+                self.mic.blockSignals(True); self.mic.setValue(v); self.mic.blockSignals(False)
+                self.mic_lbl.setText(str(v))
+                self.radio.send(f'MG{v:03d};')
+            except (TypeError, ValueError):
+                pass
+        sw = self.settings.value(f'swmic_{cls}', None)
+        if sw is not None:
+            try:
+                self.swmic.setValue(max(0, min(300, int(sw))))   # _on_swmic applies mic_gain
+            except (TypeError, ValueError):
+                pass
+        if cls in ('data', 'cw'):                                 # compression OFF for data/cw
+            self.cmp.blockSignals(True); self.cmp.setValue(0); self.cmp.blockSignals(False)
+            self.cmp_lbl.setText('0')
+            self.radio.send('CP000;')
+        else:                                                     # SSB / AM-FM: restore saved
+            cp = self.settings.value(f'cp_{cls}', None)
+            if cp is not None:
+                try:
+                    v = max(0, min(40, int(cp)))
+                    self.cmp.blockSignals(True); self.cmp.setValue(v); self.cmp.blockSignals(False)
+                    self.cmp_lbl.setText(str(v))
+                    self.radio.send(f'CP{v:03d};')
+                except (TypeError, ValueError):
+                    pass
 
     def _on_ptt(self, on):
         self.radio.set_ptt(on)
