@@ -53,11 +53,11 @@ from PyQt6.QtGui import QFont, QIcon, QShortcut, QKeySequence      # noqa: E402
 from PyQt6.QtWidgets import (                                      # noqa: E402
     QApplication, QWidget, QLabel, QLineEdit, QPushButton, QSlider, QProgressBar,
     QGridLayout, QHBoxLayout, QVBoxLayout, QGroupBox, QComboBox, QTabWidget,
-    QSpinBox, QMenu, QCheckBox, QDialog, QDialogButtonBox, QScrollArea)
+    QSpinBox, QDoubleSpinBox, QMenu, QCheckBox, QDialog, QDialogButtonBox, QScrollArea)
 
 # Single source of truth for the app version. The window title shows it, the
 # Server tab shows it, and the build scripts read it from here (see build/).
-__version__ = '0.9.9a'
+__version__ = '1.0'
 
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
@@ -127,6 +127,172 @@ class SpotTone:
             self.stream.stop(); self.stream.close()
         except Exception:
             pass
+
+
+def _audio_taper(frac):
+    """Map a 0..1 slider fraction to a playback AMPLITUDE on a perceptual (≈log)
+    curve, so equal slider steps sound like equal loudness steps and a mid setting
+    is a comfortable level rather than near-full. ~40 dB range; 0 -> silent, 1 ->
+    full. (A linear amplitude slider felt like it jumped from quiet to very loud --
+    the HaliKey monitor especially -- because hearing is logarithmic.)"""
+    frac = max(0.0, min(1.0, float(frac)))
+    if frac <= 0.0:
+        return 0.0
+    return 10.0 ** ((frac - 1.0) * 2.0)      # (frac-1)*40 dB -> -40..0 dB
+
+
+class Sidetone:
+    """A gated local sidetone for the software keyer. The tone plays continuously
+    but its amplitude follows key(down, at) with a short (~4 ms) ramp so key edges
+    are click-free. It is local to the computer -- a low-latency monitor of your own
+    sending, independent of the K3's own (laggy, over-the-link) sidetone.
+
+    EVEN timing: each edge carries the keyer's intended perf_counter time (`at`).
+    That time is mapped to an absolute frame index on the sound card's own clock
+    (which plays at a rock-steady rate) and the edge is rendered at the EXACT sample
+    inside the callback -- not snapped to a block boundary. So the sidetone's element
+    spacing is as even as the radio keying, instead of jittering by one audio block.
+    A small fixed look-ahead (a couple of block periods) lets every edge land in
+    frames not yet generated, so nothing is ever forced to the block start."""
+
+    def __init__(self, hz=600, device=None, level=0.25):
+        import numpy as np
+        import sounddevice as sd
+        self.np, self.sd = np, sd
+        self.hz = max(100, min(3000, int(hz)))
+        self.level = max(0.0, min(1.0, float(level)))
+        self.phase = 0.0
+        self.rate = 48000
+        self._gain = 0.0            # current envelope gain (0..1), carries across blocks
+        self._target = 0.0          # amplitude after the last scheduled edge
+        self._started = False
+        self.stream = None
+        self._perf = time.perf_counter
+        # Sample-accurate scheduling state.
+        self._ev_lock = threading.Lock()
+        self._events = []           # (absolute_frame_index: float, target: 0.0/1.0)
+        self._frames_out = 0        # total frames the callback has emitted
+        self._ref_perf0 = None      # anchor: perf_counter == frame index _ref_frame0
+        self._ref_frame0 = 0
+        self._latency = 0.025       # look-ahead so edges land in not-yet-made frames
+        self._latency_set = False   # becomes True once we know the real block size
+        # Open robustly: some output devices (e.g. the MacBook speaker) reject the
+        # settings another (the headphones) accepts. Try the chosen device, then
+        # the system default, at 48 k then 8 k. Ask for low latency so PortAudio
+        # hands us small blocks (finer edge placement); no fixed blocksize (a fixed
+        # small one was failing on the built-in speaker after an output switch).
+        last = None
+        for dev, rate in ((device, 48000), (device, 8000), (None, 48000), (None, 8000)):
+            try:
+                st = sd.OutputStream(samplerate=rate, channels=1, dtype='int16',
+                                     device=dev, latency='low', callback=self._cb)
+                st.start()
+                self.stream, self.rate, self._started = st, rate, True
+                return
+            except Exception as e:
+                last = e
+                try:
+                    st.close()
+                except Exception:
+                    pass
+        raise last if last is not None else RuntimeError('no output device for sidetone')
+
+    def _cb(self, outdata, frames, t, status):
+        np = self.np
+        now = self._perf()
+        rate = self.rate
+        ramp = max(1, int(rate * 0.004))        # ~4 ms attack/decay: click-free, crisp
+        step = 1.0 / ramp                        # envelope change per sample
+        with self._ev_lock:
+            start = self._frames_out
+            if self._ref_perf0 is None:
+                self._ref_perf0, self._ref_frame0 = now, start
+            if not self._latency_set:
+                # A couple of block periods of look-ahead -- enough that an edge
+                # keyed "now" lands in frames we have not generated yet.
+                self._latency = max(0.012, (frames / rate) * 2.0 + 0.004)
+                self._latency_set = True
+            due, keep = [], []
+            for fe, tg in self._events:
+                if fe < start + frames:
+                    due.append((max(0, int(fe - start)), tg))
+                else:
+                    keep.append((fe, tg))
+            self._events = keep
+            # While idle and silent, re-anchor to now so perf/audio clock drift can
+            # never accumulate across characters.
+            if not keep and not due and self._gain == 0.0 and self._target == 0.0:
+                self._ref_perf0, self._ref_frame0 = now, start
+            self._frames_out = start + frames
+        # Split the block into segments at each edge and ramp toward each target.
+        due.sort()
+        cur = self._target
+        seq, last_k = [], 0
+        for k, tg in due:
+            if k < last_k:
+                k = last_k                       # keep sample positions monotonic
+            if k > last_k:
+                seq.append((last_k, k, cur))
+            cur = tg
+            last_k = k
+        seq.append((last_k, frames, cur))
+        env = np.empty(frames, dtype=np.float32)
+        g = self._gain
+        for a, b, tg in seq:
+            if b <= a:
+                continue
+            if g == tg:
+                env[a:b] = tg
+                continue
+            d = step if tg > g else -step
+            need = abs(tg - g) / step
+            r = max(1, int(min(b - a, need)))
+            seg = g + np.arange(1, r + 1, dtype=np.float32) * d
+            env[a:a + r] = np.clip(seg, min(g, tg), max(g, tg))
+            g = float(env[a + r - 1])
+            if b > a + r:
+                env[a + r:b] = tg
+                g = tg
+        self._gain, self._target = g, cur
+        w = 2 * np.pi * self.hz / rate
+        n = np.arange(frames)
+        s = np.sin(self.phase + w * n) * env * self.level * 32767.0
+        self.phase = float((self.phase + w * frames) % (2 * np.pi))
+        outdata[:, 0] = s.astype(np.int16)
+
+    def key(self, down, at=None):
+        """Schedule a key edge. `at` is the keyer's intended perf_counter time of
+        the edge; the edge is placed at the matching sample so spacing stays even."""
+        tgt = 1.0 if down else 0.0
+        now = self._perf()
+        if at is None:
+            at = now
+        with self._ev_lock:
+            if self._ref_perf0 is None:
+                fe = float(self._frames_out)     # stream not producing yet: next block
+            else:
+                fe = self._ref_frame0 + (at + self._latency - self._ref_perf0) * self.rate
+                if fe < self._frames_out:
+                    fe = float(self._frames_out)
+            self._events.append((fe, tgt))
+
+    def set_level(self, level):
+        self.level = max(0.0, min(1.0, float(level)))
+
+    def set_pitch(self, hz):
+        self.hz = max(100, min(3000, int(hz)))
+
+    def start(self):
+        if self.stream is not None and not self._started:
+            self.stream.start(); self._started = True
+
+    def stop(self):
+        try:
+            if self.stream is not None:
+                self.stream.stop(); self.stream.close()
+        except Exception:
+            pass
+        self.stream = None
 
 
 # ---- click-a-digit frequency display ----------------------------------------
@@ -396,12 +562,14 @@ class K3Radio(QObject):
                 pass
         threading.Thread(target=worker, daemon=True).start()
 
-    def cw_key(self, down):
-        """Forward a real-time key edge to the radio over RemoteRig channel 05.
-        Used by the paddle/MIDI/Vail keyer and the Test Key, as opposed to
-        send_cw() which types text through the K3's own KY keyer."""
+    def cw_key(self, down, at=None):
+        """Forward a key edge to the radio over RemoteRig channel 05. `at` is the
+        edge's intended perf_counter time, so the software keyer's element spacing
+        survives send-side jitter (see RrcLink.cw_key). Used by the paddle/MIDI/
+        Vail keyer and the Test Key, as opposed to send_cw() which types text
+        through the K3's own KY keyer."""
         if self.link and self.connected:
-            self.link.cw_key(down)
+            self.link.cw_key(down, at)
 
     def set_cw_wpm(self, wpm):
         """Tell the keying channel the current speed; it rides in the channel-05
@@ -422,9 +590,63 @@ class K3Radio(QObject):
         self.connected = False
 
 
+class SmoothBar(QProgressBar):
+    """A meter bar whose fill eases toward its target each UI tick instead of
+    snapping, so the coarse, intermittent power/ALC readings the K3 sends (a
+    0-12 / 0-7 bargraph, polled a few times a second) move smoothly. Call
+    set_target() when a reading arrives and ease() on a fast timer; the text is
+    formatted from the eased value by textfn. A higher internal scale gives the
+    bar finer steps than the radio's raw bargraph."""
+
+    def __init__(self, disp_max, scale, textfn, idle='—', rise=0.45, fall=0.22):
+        super().__init__()
+        self.scale = scale
+        self.textfn = textfn
+        self.idle = idle
+        self.rise, self.fall = rise, fall
+        self._disp = 0.0
+        self._tgt = 0.0
+        self._active = False
+        self._last_i = -1
+        self._last_fmt = None
+        self.setRange(0, int(round(disp_max * scale)))
+        self.setTextVisible(True)
+        self.setFixedHeight(16)
+        self.setFormat(idle)
+        self.setStyleSheet(
+            'QProgressBar { border: 1px solid #777; border-radius: 3px; text-align: center; }'
+            'QProgressBar::chunk { background-color: #1e88e5; }')
+
+    def set_disp_max(self, disp_max):
+        m = int(round(disp_max * self.scale))
+        if m != self.maximum():
+            self.setRange(0, m)
+
+    def set_target(self, disp_value):
+        self._tgt = max(0.0, float(disp_value)) * self.scale
+        self._active = True
+
+    def reset(self):
+        self._tgt = 0.0          # ease down to zero, then show the idle text
+        self._active = False
+
+    def ease(self):
+        a = self.rise if self._tgt >= self._disp else self.fall
+        self._disp += (self._tgt - self._disp) * a
+        if abs(self._tgt - self._disp) < 0.5:
+            self._disp = self._tgt
+        i = int(round(self._disp))
+        fmt = self.textfn(self._disp / self.scale) if (self._active or self._disp >= 0.5) else self.idle
+        if i != self._last_i or fmt != self._last_fmt:
+            self._last_i, self._last_fmt = i, fmt
+            self.setValue(i)
+            self.setFormat(fmt)
+
+
 # ---- main window ------------------------------------------------------------
 class K3Panel(QWidget):
     nr_status_sig = pyqtSignal(str)                 # NR calibration status (worker->GUI)
+    sig_midi_ptt = pyqtSignal(bool)                 # HaliKey PTT note (keyer thread -> GUI)
     nr_enabled_sig = pyqtSignal(bool)              # reflect NR enable in the checkbox
     nr_busy_sig = pyqtSignal(bool)                 # Calibrate button enabled (worker->GUI)
 
@@ -437,6 +659,11 @@ class K3Panel(QWidget):
         self.bridge = None                         # CAT bridge (WSJT-X/FreeDV/loggers)
         self.cw_macros = None                      # CW macros pop-out window
         self.keyer = None                          # MIDI/Vail keyer (vailkeyer.MidiKeyer)
+        self._iambic = None                        # software iambic keyer (HaliKey paddle)
+        self._sidetone = None                      # local keyer sidetone (Sidetone)
+        self._sidetone_wanted = False              # keep rebuilding it on device changes
+        self._sidetone_level = 0.0
+        self._sidetone_hz = 600
         self.spot = None                           # local zero-beat Spot tone
         self._saved_ml = None                      # K3 monitor level saved while muted
         self._shutting_down = False                # app close vs. CW-window close
@@ -444,6 +671,21 @@ class K3Panel(QWidget):
         self._mode_a_want = None                   # mode we asked VFO A to be (verify/retry)
         self._mode_a_tries = 0                     # re-assert attempts left if it won't take
         self._resyncing = False                    # guard: Resync in progress (teardown->re-INVITE)
+        # Per-mode bandwidth memory ('cw'/'ssb'/'data' -> last Hz), persisted. On a
+        # mode change the mode's remembered BW is restored (its default the first
+        # time). Applied only once the MD change is CONFIRMED, so the radio's own
+        # per-mode filter recall / MD re-assert can't clobber it (see _settle_a_mode).
+        self._bw_mem = {}
+        for cls in ('cw', 'ssb', 'data'):
+            v = self.settings.value(f'bwmem_{cls}', None)
+            try:
+                if v is not None:
+                    self._bw_mem[cls] = int(v)
+            except (ValueError, TypeError):
+                pass
+        self._settle_pending = False               # a VFO-A mode change awaiting confirm
+        self._settle_bw = None                     # BW (Hz) to apply once confirmed
+        self._settle_cls = None                    # class whose center to apply once confirmed
         try:
             self._cw_wpm = int(self.settings.value('cw_wpm', 26))   # keyer speed, persisted
         except (ValueError, TypeError):
@@ -485,6 +727,95 @@ class K3Panel(QWidget):
         self.vox_timer = QTimer(self)              # fast: mic level + VOX decision
         self.vox_timer.timeout.connect(self._vox_tick)
         self.vox_timer.start(50)
+
+        self.meter_ease = QTimer(self)             # fast: ease PWR/ALC bars smoothly
+        self.meter_ease.timeout.connect(self._ease_meters)
+        self.meter_ease.start(33)
+
+        # HaliKey PTT (note 31) arrives on the MIDI callback thread; marshal it
+        # onto the GUI thread before touching the radio/PTT button.
+        self.sig_midi_ptt.connect(self._midi_ptt)
+
+    def _ease_meters(self):
+        self.pwr_meter.ease()
+        self.alc_meter.ease()
+
+    def _midi_ptt(self, down):
+        if not self.radio.connected:
+            return
+        if self.ptt_btn.isChecked() != down:
+            self.ptt_btn.blockSignals(True); self.ptt_btn.setChecked(down); self.ptt_btn.blockSignals(False)
+        self.radio.set_ptt(down)
+        self._update_vfo_highlight()
+
+    def start_sidetone(self, level, hz):
+        """Want a local keyer sidetone at this slider setting/pitch, on the selected
+        output device. `level` is the 0..1 slider fraction; it is run through a
+        perceptual taper to an amplitude. level<=0 means none. The 'wanted' state
+        lets it be rebuilt on an output-device change even if the current stream
+        failed to open."""
+        self._sidetone_wanted = level > 0
+        self._sidetone_level = _audio_taper(level)
+        self._sidetone_hz = hz
+        self._build_sidetone()
+
+    def _build_sidetone(self):
+        if self._sidetone is not None:
+            self._sidetone.stop()
+            self._sidetone = None
+        if not self._sidetone_wanted:
+            return
+        dev = self.out_combo.currentData() if hasattr(self, 'out_combo') else None
+        try:
+            self._sidetone = Sidetone(hz=self._sidetone_hz, device=dev, level=self._sidetone_level)
+            self._sidetone.start()
+        except Exception as e:
+            self._sidetone = None
+            self.status.setText(f'Local sidetone unavailable: {e}')
+
+    def stop_sidetone(self):
+        self._sidetone_wanted = False
+        if self._sidetone is not None:
+            self._sidetone.stop()
+            self._sidetone = None
+
+    def sidetone_key(self, down, at=None):
+        """Route a keyer sidetone edge to the CURRENT sidetone stream. The keyer
+        calls this (not the Sidetone object directly) so that rebuilding the stream
+        on an output-device change is transparent to it. `at` is the edge's intended
+        perf_counter time, so the sidetone can place it at the exact sample."""
+        st = self._sidetone
+        if st is not None:
+            st.key(down, at)
+
+    def sidetone_set_level(self, level):
+        """`level` is the 0..1 slider fraction; apply the same perceptual taper."""
+        self._sidetone_wanted = level > 0
+        self._sidetone_level = _audio_taper(level)
+        if self._sidetone is not None:
+            self._sidetone.set_level(self._sidetone_level)
+
+    def sidetone_set_pitch(self, hz):
+        self._sidetone_hz = hz
+        if self._sidetone is not None:
+            self._sidetone.set_pitch(hz)
+
+    def _kick_af_gain(self):
+        """Bump the AF gain a few counts and back, so receive audio comes up on
+        connect without having to move the slider by hand (the RRC/K3 often stays
+        silent until the control is actually moved). Ends on the wanted level."""
+        if not self.radio.connected:
+            return
+        v = self.af.value()
+        self.radio.send(f'AG{min(255, v + 12):03d};')    # nudge up (a clear move)
+        QTimer.singleShot(400,
+            lambda: self.radio.send(f'AG{v:03d};') if self.radio.connected else None)
+
+    def stop_software_keyer(self):
+        if self._iambic is not None:
+            self._iambic.stop()
+            self._iambic = None
+        self.stop_sidetone()
 
     # ---------- top-level layout ----------
     def _build_ui(self):
@@ -720,8 +1051,11 @@ class K3Panel(QWidget):
         g = QGroupBox('Meters / Gain')
         grid = QGridLayout(g); grid.setVerticalSpacing(3)
         self.s_meter = self._bar(21, 'S —')        # RX, from SM
-        self.pwr_meter = self._bar(12, 'PWR —')    # TX, from BG while TM0
-        self.alc_meter = self._bar(7, 'ALC —')     # TX, from BG while TM1
+        # Power and ALC ease smoothly toward each new reading (SmoothBar), driven
+        # by the fast meter-ease timer, so they don't jump between coarse bargraph
+        # samples. scale=10 gives the bar finer steps than the K3's raw 0-12 / 0-7.
+        self.pwr_meter = SmoothBar(12, 10, lambda w: f'PWR ~{int(round(w))} W', idle='PWR —')
+        self.alc_meter = SmoothBar(7, 10, lambda b: f'ALC {int(round(b))}/7', idle='ALC —')
         self.swr_meter = self._bar(40, 'SWR —')    # TX, from SW (1.0-5.0:1)
         grid.addWidget(self.s_meter, 0, 0); grid.addWidget(self.pwr_meter, 0, 1)
         grid.addWidget(self.alc_meter, 1, 0); grid.addWidget(self.swr_meter, 1, 1)
@@ -1410,8 +1744,9 @@ class K3Panel(QWidget):
         # keying default per mode (CW -> VOX, SSB -> PTT, ...)
         # audio
         self.af.setValue(int(s.value('af', 180)))                 # restore last AF level
-        self._restore_combo(self.out_combo, s.value('out_device', -1))
-        self._restore_combo(self.in_combo, s.value('in_device', -1))
+        # Restore audio devices by NAME (indices can shuffle between runs).
+        self._restore_combo_by_name(self.out_combo, s.value('out_device_name', ''))
+        self._restore_combo_by_name(self.in_combo, s.value('in_device_name', ''))
         self.vol.setValue(int(s.value('volume', 100)))
         self.mute_btn.setChecked(s.value('muted', 'false') in (True, 'true'))
         self.jitter_spin.setValue(int(s.value('jitter_ms', 60)))
@@ -1442,6 +1777,26 @@ class K3Panel(QWidget):
             if combo.itemData(i) == value:
                 combo.setCurrentIndex(i); return
 
+    @staticmethod
+    def _combo_dev_name(combo):
+        """The NAME of the combo's current audio device (items read 'idx: name')."""
+        t = combo.currentText()
+        return t.split(': ', 1)[1] if ': ' in t else t
+
+    def _restore_combo_by_name(self, combo, name):
+        """Select the audio device whose NAME matches `name`. Device *indices* can
+        shuffle between runs (USB devices appearing/disappearing reorders the list),
+        so persisting and matching by name keeps the same physical devices selected
+        across restarts. Falls back to 'System default' if the name isn't present."""
+        if not name:
+            combo.setCurrentIndex(0); return
+        for i in range(combo.count()):
+            t = combo.itemText(i)
+            n = t.split(': ', 1)[1] if ': ' in t else t
+            if n == name:
+                combo.setCurrentIndex(i); return
+        combo.setCurrentIndex(0)
+
     def _save_settings(self):
         s = self.settings
         s.setValue('ip', self.ip_edit.text())
@@ -1454,6 +1809,8 @@ class K3Panel(QWidget):
         od = self.out_combo.currentData(); idv = self.in_combo.currentData()
         s.setValue('out_device', od if od is not None else -1)
         s.setValue('in_device', idv if idv is not None else -1)
+        s.setValue('out_device_name', self._combo_dev_name(self.out_combo))
+        s.setValue('in_device_name', self._combo_dev_name(self.in_combo))
         s.setValue('volume', self.vol.value())
         s.setValue('muted', self.mute_btn.isChecked())
         s.setValue('jitter_ms', self.jitter_spin.value())
@@ -1538,67 +1895,111 @@ class K3Panel(QWidget):
         if self.radio.connected and self._keying_class() == 'cw':
             self.radio.send('VX1;' if vox else 'VX0;')
 
-    # Default per-mode bandwidths, matching the radio's own behaviour on a
-    # mode change: CW 500 Hz, SSB 2700 Hz, DATA 3000 Hz. AM/FM are left as-is.
+    # Default per-mode bandwidths: CW 450 Hz, SSB 2800 Hz, DATA 4000 Hz. AM/FM are
+    # left as-is. These apply the first time a mode is used; after that the mode's
+    # last-used BW is remembered (see _bw_for_class / _bw_mem).
     def _default_bw_hz(self, code):
         try:
             code = int(code)
         except (TypeError, ValueError):
             return None
         if code in (3, 7):     # CW, CW-R
-            return 500
+            return 450
         if code in (1, 2):     # LSB, USB
-            return 2700
+            return 2800
         if code in (6, 9):     # DATA, DATA-R
-            return 3000
+            return 4000
         return None            # AM / FM: leave the filter alone
 
-    def _apply_a_mode(self, code, default_bw=True):
-        """Set VFO A mode (MD) with its side effects. default_bw=True assigns the
-        mode's default filter (a dropdown pick); False keeps the current BW (a VFO
-        copy/swap, which carries its own bandwidth)."""
+    def _bw_for_class(self, cls, code):
+        """The BW to apply on entering this mode: the class's remembered last value
+        if we have one, otherwise the mode's default. None for AM/FM (leave as-is)."""
+        if cls in self._bw_mem:
+            return self._bw_mem[cls]
+        return self._default_bw_hz(code)
+
+    def _default_center_hz(self, cls):
+        """The passband center (IS) to return to on entering a mode class: the CW
+        sidetone pitch for CW, 1500 Hz for SSB and DATA, None (leave) for AM/FM."""
+        if cls == 'cw':
+            return self._cw_pitch_hz()
+        if cls in ('ssb', 'data'):
+            return 1500
+        return None
+
+    def _set_center(self, hz):
+        """Set the passband center (IS) and reflect it in the UI."""
+        if hz is None:
+            return
+        hz = max(0, min(9999, int(hz)))
+        self.is_spin.blockSignals(True); self.is_spin.setValue(hz); self.is_spin.blockSignals(False)
+        self.radio.send(f'IS {hz:04d};')
+
+    def _apply_a_mode(self, code, bw='default'):
+        """Set VFO A mode (MD) with its side effects. `bw` chooses the filter applied
+        once the mode change is CONFIRMED: 'default' = the mode's remembered-or-default
+        BW (a dropdown pick); an int = that exact BW (a VFO copy/swap, carrying its own
+        bandwidth); None = leave the current BW. The center (IS) is always returned to
+        the mode's canonical value. BW and center are applied in _settle_a_mode, after
+        the radio agrees the mode took -- doing it here let the radio's own per-mode
+        filter recall (and the MD re-assert) clobber them."""
         if code is None:
             return
         self._set_combo(self.mode_box, int(code) if str(code).isdigit() else code)
         self.radio.params['MD'] = str(code)
         self._apply_keying_for_mode()
+        cls = self._mode_class(int(code)) if str(code).isdigit() else None
+        self._settle_bw = self._bw_for_class(cls, code) if bw == 'default' else bw
+        self._settle_cls = cls
+        self._settle_pending = True
         # Remember the mode we asked for so the MD reply can confirm it actually
-        # took. On a high-latency remote link (or back-to-back with the BW set
-        # that follows) the K3 sometimes drops the MD set, which showed up as the
-        # mode "sliding back" to the previous one when the re-query returned the
-        # old value. on_param() re-asserts MD a few times until the radio agrees.
+        # took. On a high-latency remote link (or back-to-back with the BW set that
+        # follows) the K3 sometimes drops the MD set, which showed up as the mode
+        # "sliding back" when the re-query returned the old value. on_param()
+        # re-asserts MD a few times, then settles BW + center once it agrees.
         self._mode_a_want = str(code)
         self._mode_a_tries = 4
         self._after_change(f'MD{code};')
-        if default_bw:
-            hz = self._default_bw_hz(code)
-            if hz is not None:
-                self._set_bw_combo(self.bw_box, hz)
-                self.radio.send(f'BW{hz // 10:04d};')
-        # The radio moves its passband center (and CW pitch) when the mode changes;
-        # re-read them so the displayed center isn't left stale (e.g. Data->CW).
-        QTimer.singleShot(350, lambda: [self.radio.send('IS;'), self.radio.send('CW;')])
 
-    def _apply_b_mode(self, code, default_bw=True):
-        """Set VFO B mode (MD$); see _apply_a_mode for default_bw."""
+    def _settle_a_mode(self):
+        """Apply the pending VFO-A bandwidth and passband center, now that the mode
+        change is confirmed. Called from on_param() when the radio reports the mode
+        we asked for (or after the re-assert retries are exhausted)."""
+        if not self._settle_pending:
+            return
+        self._settle_pending = False
+        if self._settle_bw is not None:
+            self._set_bw_a(self._settle_bw)
+            self.radio.send('BW;')                 # read back the actual (quantized) value
+        cls = self._settle_cls
+        if cls == 'cw':
+            # Center on the CW pitch: refresh the pitch from the radio first, then
+            # set IS to it a moment later (the reply updates params['CW']).
+            self.radio.send('CW;')
+            QTimer.singleShot(300, lambda: self._set_center(self._cw_pitch_hz()))
+        else:
+            self._set_center(self._default_center_hz(cls))
+
+    def _apply_b_mode(self, code, bw='default'):
+        """Set VFO B mode (MD$); `bw` as in _apply_a_mode (B has no IS/center and no
+        re-assert, so its BW is applied after a short settle delay)."""
         if code is None:
             return
         self._set_combo(self.mode_box_b, int(code) if str(code).isdigit() else code)
         self.radio.send(f'MD${code};')
         self.radio.params['MD$'] = str(code)
-        if default_bw:
-            hz = self._default_bw_hz(code)
-            if hz is not None:
-                self._set_bw_combo(self.bw_box_b, hz)
-                self.radio.send(f'BW${hz // 10:04d};')
+        cls = self._mode_class(int(code)) if str(code).isdigit() else None
+        hz = self._bw_for_class(cls, code) if bw == 'default' else bw
+        if hz is not None:
+            QTimer.singleShot(400, lambda h=hz: self._set_bw_b(h))
 
     def _on_mode_a_changed(self):
         # Changing mode from the app is a CAT set, which AI2 does NOT echo, so
         # update the keying class right away rather than waiting for the re-query.
-        self._apply_a_mode(self.mode_box.currentData(), default_bw=True)
+        self._apply_a_mode(self.mode_box.currentData(), bw='default')
 
     def _on_mode_b_changed(self):
-        self._apply_b_mode(self.mode_box_b.currentData(), default_bw=True)
+        self._apply_b_mode(self.mode_box_b.currentData(), bw='default')
 
     def _apply_keying_for_mode(self):
         """On connect / mode change, set the VOX/PTT switch from this mode's saved
@@ -1866,14 +2267,13 @@ class K3Panel(QWidget):
     def _a_to_b(self):                             # copy VFO A -> B (freq + mode + BW)
         hz = self.vfoa.hz
         self.radio.send(f'FB{hz:011d};'); self.vfob.set_hz(hz)
-        self._apply_b_mode(self.mode_box.currentData(), default_bw=False)
-        self._set_bw_b(self.bw_box.currentData())
+        # Carry A's actual BW across (not the mode default), so B matches A.
+        self._apply_b_mode(self.mode_box.currentData(), bw=self.bw_box.currentData())
 
     def _b_to_a(self):                             # copy VFO B -> A (freq + mode + BW)
         hz = self.vfob.hz
         self.radio.send(f'FA{hz:011d};'); self.vfoa.set_hz(hz)
-        self._apply_a_mode(self.mode_box_b.currentData(), default_bw=False)
-        self._set_bw_a(self.bw_box_b.currentData())
+        self._apply_a_mode(self.mode_box_b.currentData(), bw=self.bw_box_b.currentData())
 
     def _swap_ab(self):                            # swap A <-> B (freq + mode + BW)
         a, b = self.vfoa.hz, self.vfob.hz
@@ -1881,10 +2281,11 @@ class K3Panel(QWidget):
         ba, bb = self.bw_box.currentData(), self.bw_box_b.currentData()
         self.radio.send(f'FA{b:011d};'); self.radio.send(f'FB{a:011d};')
         self.vfoa.set_hz(b); self.vfob.set_hz(a)
-        self._apply_b_mode(ca, default_bw=False)
-        self._apply_a_mode(cb, default_bw=False)
-        self._set_bw_a(bb)
-        self._set_bw_b(ba)
+        # Carry each VFO's OWN bandwidth across with its mode (not the mode default,
+        # and not left behind). VFO A's BW is applied once its mode is confirmed
+        # (_settle_a_mode), so the radio's per-mode filter recall can't clobber it.
+        self._apply_b_mode(ca, bw=ba)
+        self._apply_a_mode(cb, bw=bb)
 
     def _rit_xit(self, base, on):
         self.radio.send(f'{base}{1 if on else 0};'); self.radio.send('RO;')
@@ -1905,12 +2306,28 @@ class K3Panel(QWidget):
         self.rit_off.setText('0 Hz')
 
     def _apply_bw(self):
-        self.radio.send(f'BW{self.bw_box.currentData() // 10:04d};')
+        hz = self.bw_box.currentData()
+        self.radio.send(f'BW{hz // 10:04d};')
         self.radio.send('BW;')                     # read back the actual (quantized) value
+        self._remember_bw(hz)                      # this becomes the mode's last value
 
     def _apply_bw_b(self):
-        self.radio.send(f'BW${self.bw_box_b.currentData() // 10:04d};')
+        hz = self.bw_box_b.currentData()
+        self.radio.send(f'BW${hz // 10:04d};')
         self.radio.send('BW$;')
+        self._remember_bw(hz)
+
+    def _remember_bw(self, hz):
+        """Record this bandwidth as the current VFO-A mode class's last-used value,
+        so returning to that mode restores it (its default applies only the first
+        time). Keyed on VFO A's mode, which the BW dropdowns act on."""
+        try:
+            cls = self._mode_class(int(self.mode_box.currentData()))
+        except (TypeError, ValueError):
+            cls = None
+        if cls in ('cw', 'ssb', 'data') and hz:
+            self._bw_mem[cls] = int(hz)
+            self.settings.setValue(f'bwmem_{cls}', int(hz)); self.settings.sync()
 
     def _set_bw_combo(self, box, hz):
         for i in range(box.count()):
@@ -1986,6 +2403,13 @@ class K3Panel(QWidget):
             self.status.setText('Audio reopened.')
         else:
             self._show_audio_devices()
+        # The keyer sidetone is its own output stream, so move it to the newly
+        # selected output device too (otherwise it stays on the old one -- e.g. the
+        # radio audio follows to the speaker but the sidetone stays in the
+        # headphones). Rebuild from the 'wanted' state so it comes back even if the
+        # previous stream had failed to open on some device.
+        if self._sidetone_wanted:
+            self._build_sidetone()
 
     def _resync_audio(self):
         """Re-establish the RemoteRig audio session (a fresh SIP INVITE), the way
@@ -2076,6 +2500,12 @@ class K3Panel(QWidget):
             if self.radio.link:
                 self.radio.link.mic_gain = self.swmic.value() / 100.0
             self.radio.send(f'AG{self.af.value():03d};')   # restore last AF level
+            # Nudge the AF gain up and back after connecting, so receive audio comes
+            # up without touching the slider. It must happen AFTER the RRC/K3 audio
+            # is actually streaming, not the instant SIP connects, or it does
+            # nothing -- so it is scheduled well after connect, and repeated once.
+            QTimer.singleShot(2000, self._kick_af_gain)
+            QTimer.singleShot(3500, self._kick_af_gain)
             self.radio.send(f'KS{self._cw_wpm:03d};')      # restore last keyer speed
             self.radio.set_cw_wpm(self._cw_wpm)            # seed the channel-05 keying speed
             # re-apply the sidetone mute if a keyer is active and it is wanted
@@ -2111,6 +2541,9 @@ class K3Panel(QWidget):
                 self._mode_a_want = None           # confirmed
             self._set_combo(self.mode_box, int(val) if val.isdigit() else None)
             self._apply_keying_for_mode()          # CW -> VOX, SSB -> PTT, etc.
+            # Mode is now settled (confirmed or given up) -- apply its bandwidth and
+            # center. Guarded, so an unsolicited MD from the rig does nothing here.
+            self._settle_a_mode()
         elif base == 'MD$':
             self._set_combo(self.mode_box_b, int(val) if val.isdigit() else None)
         elif base == 'BN':
@@ -2157,6 +2590,7 @@ class K3Panel(QWidget):
             self.cwpitch_lbl.setText(f'{pitch} Hz')
             if self.keyer is not None:              # keep the Vail adapter's sidetone
                 self.keyer.set_pitch(pitch)         # pitch in step with this radio
+            self.sidetone_set_pitch(pitch)          # local keyer sidetone tracks CW pitch
         elif base == 'ML' and val.isdigit():
             self.ml.blockSignals(True); self.ml.setValue(int(val)); self.ml.blockSignals(False)
             self.ml_lbl.setText(str(int(val)))
@@ -2196,7 +2630,7 @@ class K3Panel(QWidget):
                 return
             bars = int(val[:2])
             if self._m_state == 'ALC':             # ALC bargraph (K3: 0-7)
-                self.alc_meter.setValue(min(7, bars)); self.alc_meter.setFormat(f'ALC {bars}/7')
+                self.alc_meter.set_target(min(7, bars))   # eased by the meter-ease timer
             else:                                  # forward power -> estimated watts
                 self._pwr_bars = bars
                 # The K3 reports only a 0-12 bargraph, too coarse to tell 5 W from
@@ -2206,11 +2640,9 @@ class K3Panel(QWidget):
                 # DATA it follows drive, same as the real output.
                 pc = self.pwr.value() if self.pwr.value() > 0 else 10
                 fs = 12 if pc <= 10 else 120
-                watts = int(round(bars / 12.0 * fs))
-                if self.pwr_meter.maximum() != fs:
-                    self.pwr_meter.setRange(0, fs)
-                self.pwr_meter.setValue(min(fs, watts))
-                self.pwr_meter.setFormat(f'PWR ~{watts} W')
+                watts = bars / 12.0 * fs
+                self.pwr_meter.set_disp_max(fs)
+                self.pwr_meter.set_target(min(fs, watts))  # eased by the meter-ease timer
         elif base == 'SW' and val.isdigit() and self._was_tx:
             # SWR only means something with steady forward power. At key-up and
             # key-down the K3 reports a bogus near-max SWR (forward power ~0), so
@@ -2252,9 +2684,9 @@ class K3Panel(QWidget):
             if self._was_tx:                         # confirmed RX: clear TX meters
                 self._was_tx = False
                 self._pwr_bars = 0
-                for m, f in ((self.pwr_meter, 'PWR —'), (self.alc_meter, 'ALC —'),
-                             (self.swr_meter, 'SWR —')):
-                    m.setValue(0); m.setFormat(f)
+                self.pwr_meter.reset()               # ease PWR/ALC down smoothly to idle
+                self.alc_meter.reset()
+                self.swr_meter.setValue(0); self.swr_meter.setFormat('SWR —')
             self.radio.send('SM;')
             return
         self._rx_confirm = 0                          # still transmitting
@@ -2311,6 +2743,7 @@ class K3Panel(QWidget):
             self.spot.stop(); self.spot = None
         if self.keyer is not None:
             self.keyer.close()
+        self.stop_software_keyer()                  # stop iambic keyer + local sidetone
         if self.cw_macros is not None:
             self.cw_macros.close()                 # saves its geometry (see CWMacros)
         self.radio.close()
@@ -2536,7 +2969,7 @@ class CWMacros(QWidget):
         kgl.addWidget(QLabel('Device'), r, 0)
         self.keydev_type = QComboBox()
         self.keydev_type.addItems(['None', 'Vail Audio Adapter', 'Vail Adapter',
-                                   'Generic MIDI'])
+                                   'Generic MIDI', 'HaliKey'])
         self.keydev_type.setCurrentText(self.s.value('keydev_type', 'None') or 'None')
         self.keydev_type.activated.connect(lambda _=0: self._apply_keyer())
         kgl.addWidget(self.keydev_type, r, 1)
@@ -2563,6 +2996,22 @@ class CWMacros(QWidget):
         self.keydev_swap.setChecked(self.s.value('keydev_swap', 'false') == 'true')
         self.keydev_swap.toggled.connect(self._on_keyer_swap)
         kgl.addWidget(self.keydev_swap, r, 2)
+
+        r += 1
+        kgl.addWidget(QLabel('Weight'), r, 0)
+        self.keydev_weight = QDoubleSpinBox()
+        self.keydev_weight.setRange(0.70, 1.30); self.keydev_weight.setSingleStep(0.05)
+        self.keydev_weight.setDecimals(2)
+        try:
+            self.keydev_weight.setValue(float(self.s.value('keydev_weight', 1.0) or 1.0))
+        except (TypeError, ValueError):
+            self.keydev_weight.setValue(1.0)
+        self.keydev_weight.setToolTip('Mark/space weighting. 1.00 = standard (dah = 3x dit, '
+                                      'spaces = 1x dit). Below 1.00 lightens the marks and '
+                                      'opens the spaces; above 1.00 fattens the marks and '
+                                      'tightens the spaces. Speed (WPM) is unchanged.')
+        self.keydev_weight.valueChanged.connect(self._on_keyer_weight)
+        kgl.addWidget(self.keydev_weight, r, 1)
 
         r += 1
         kgl.addWidget(QLabel('Sidetone'), r, 0)
@@ -2630,6 +3079,7 @@ class CWMacros(QWidget):
         if panel.keyer is not None:
             panel.keyer.close()
             panel.keyer = None
+        panel.stop_software_keyer()            # stop any iambic keyer + local sidetone
         self._unmute_remote()
 
         if typ == 'None':
@@ -2643,7 +3093,34 @@ class CWMacros(QWidget):
             return
 
         is_vail = typ.startswith('Vail')
-        k = vailkeyer.MidiKeyer(on_key=panel.radio.cw_key, log=self._keyer_status)
+        is_halikey = (typ == 'HaliKey')
+
+        if is_halikey:
+            # The HaliKey is a raw contact->MIDI interface with no keyer of its own.
+            # Turn its paddle contacts (notes 20/21) into timed CW elements with a
+            # software iambic keyer; the straight-key contact (note 30) keys the
+            # transmitter directly; note 31 is PTT. A local, low-latency sidetone
+            # (the Sidetone slider) lets you hear your sending without the laggy K3
+            # monitor. "Swap paddles" flips which note is dit vs dah.
+            panel.start_sidetone(self._sidetone_frac(), self._k3_pitch_hz())
+            tone = panel.sidetone_key          # indirect: survives a sidetone rebuild
+            iamb = vailkeyer.IambicKeyer(send_key=panel.radio.cw_key, tone=tone,
+                                         wpm=self.cur_wpm(), mode=self.keydev_mode.currentText(),
+                                         weight=self.keydev_weight.value(),
+                                         log=self._keyer_status)
+            iamb.start()
+            panel._iambic = iamb
+
+            def straight(down, _t=tone):          # straight-key contact: key + sidetone
+                panel.radio.cw_key(down); _t(down)
+
+            dit_n, dah_n = (21, 20) if self.keydev_swap.isChecked() else (20, 21)
+            k = vailkeyer.MidiKeyer(on_key=straight, log=self._keyer_status,
+                                    on_ptt=panel.sig_midi_ptt.emit, ptt_note=31,
+                                    on_dit=iamb.set_dit, on_dah=iamb.set_dah,
+                                    dit_note=dit_n, dah_note=dah_n)
+        else:
+            k = vailkeyer.MidiKeyer(on_key=panel.radio.cw_key, log=self._keyer_status)
         k.wpm = self.cur_wpm()
         k.pitch_hz = self._k3_pitch_hz()
         k.keyer_mode = self.keydev_mode.currentText()
@@ -2651,11 +3128,22 @@ class CWMacros(QWidget):
         k.sidetone_level = self.keydev_st.value() / 100.0
         if not k.open(port, is_vail=is_vail):
             panel.keyer = None
+            panel.stop_software_keyer()
             return
         panel.keyer = k
         if typ == 'Vail Adapter' and k.keyer_mode == 'Passthrough':
             self._keyer_status('Passthrough needs an app-side keyer (not yet available); '
                                'pick a keyer mode so the adapter keys itself.')
+        if is_halikey:
+            if panel._iambic is not None and panel._iambic.mode == 'direct':
+                self._keyer_status('HaliKey: both paddle contacts key directly (cootie/straight). '
+                                   'Pick Iambic A or B for dit/dah generation. Note 31 = PTT; '
+                                   'K3 in CW with QSK to transmit.')
+            else:
+                self._keyer_status(f'HaliKey: paddle sends iambic CW ({self.keydev_mode.currentText()}); '
+                                   'note 30 = straight key, note 31 = PTT. Local sidetone follows the '
+                                   'Sidetone slider — "Mute monitor" silences the K3\'s laggy one. '
+                                   'K3 in CW with QSK to transmit.')
         if self.mute_remote.isChecked():
             self._mute_remote()
 
@@ -2668,19 +3156,38 @@ class CWMacros(QWidget):
     def _on_keyer_mode(self):
         mode = self.keydev_mode.currentText()
         self.s.setValue('keydev_mode', mode); self.s.sync()
-        if self.panel.keyer is not None:
+        if self.keydev_type.currentText() == 'HaliKey':
+            self._apply_keyer()                    # rebuild the software keyer in the new mode
+        elif self.panel.keyer is not None:
             self.panel.keyer.set_keyer_mode(mode)
 
     def _on_keyer_swap(self, on):
         self.s.setValue('keydev_swap', 'true' if on else 'false'); self.s.sync()
+        if self.keydev_type.currentText() == 'HaliKey':
+            self._apply_keyer()                    # rebuild to swap dit/dah note routing
+            return
         if self.panel.keyer is not None:
             self.panel.keyer.set_paddles_reversed(on)
+
+    def _on_keyer_weight(self, val):
+        self.s.setValue('keydev_weight', val); self.s.sync()
+        if self.panel._iambic is not None:
+            self.panel._iambic.set_weight(val)     # live: rebalance marks vs spaces
+
+    def _sidetone_frac(self):
+        """The Sidetone Monitor slider as a 0..1 fraction (the panel applies the
+        perceptual taper)."""
+        return self.keydev_st.value() / 100.0
 
     def _on_keyer_sidetone(self):
         v = self.keydev_st.value()
         self.s.setValue('keydev_sidetone', v); self.s.sync()
+        if self.keydev_type.currentText() == 'HaliKey':
+            # Rebuild/adjust the local sidetone (handles off->on, on->off, level).
+            self.panel.start_sidetone(v / 100.0, self._k3_pitch_hz())
+            return
         if self.panel.keyer is not None:
-            self.panel.keyer.set_sidetone_level(v / 100.0)
+            self.panel.keyer.set_sidetone_level(_audio_taper(v / 100.0))
 
     def _on_mute_remote_toggled(self, on):
         self.s.setValue('keydev_mute_remote', 'true' if on else 'false'); self.s.sync()
@@ -2797,6 +3304,8 @@ class CWMacros(QWidget):
         self.panel.radio.set_cw_wpm(v)            # channel-05 keying fields
         if self.panel.keyer is not None:          # the Vail adapter's own keyer (CC1)
             self.panel.keyer.set_wpm(v)
+        if self.panel._iambic is not None:        # the software iambic keyer (HaliKey)
+            self.panel._iambic.set_wpm(v)
         self.s.setValue('cw_wpm', v); self.s.sync()
 
     def cur_wpm(self):
@@ -2927,6 +3436,15 @@ def resource_path(name):
 
 
 def main():
+    # Python's default thread switch interval is 5 ms: a background thread (the
+    # software CW keyer) can be held off the GIL that long by the GUI, the audio
+    # callbacks or the link loop, which is heard as keying latency and jitter.
+    # Drop it to 1 ms so the keyer thread gets the CPU promptly (as W7DA does in
+    # K4Companion). Cheap; it only makes threads yield a little more often.
+    try:
+        sys.setswitchinterval(0.0005)
+    except (ValueError, AttributeError):
+        pass
     app = QApplication(sys.argv)
     app.setApplicationName('k3panel')
     # Tighten group-box vertical overhead so the whole window fits shorter screens

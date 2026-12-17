@@ -1,9 +1,293 @@
 # Changelog
 
-All notable changes to k3panel. Versions follow [SemVer](https://semver.org/):
-MAJOR.MINOR.PATCH. The running version is shown in the window title and on the
-Server tab, and is the single source in `k3panel.py` (`__version__`) that the
-build scripts read.
+All notable changes to k3panel. Releases are numbered MAJOR.MINOR (1.0, 1.1, …),
+with a .PATCH added only for a bug-fix on a release (1.0.1) and an `rcN` suffix for
+release candidates tested on the dev branch (1.1rc0). The running version is shown
+in the window title and on the Server tab, and is the single source in `k3panel.py`
+(`__version__`) that the build scripts read.
+
+## [1.0] - 2026-12-17
+
+First stable release. Consolidates the 1.0.0rc0–rc12 work: HaliKey MIDI iambic
+keying with a dedicated keyer thread and timestamp-exact element spacing; a
+sample-accurate, even local sidetone with a perceptual level taper; smooth PWR/ALC
+meters; ad-hoc code-signing in CI; per-mode default + remembered bandwidths (CW
+450 / SSB 2800 / DATA 4000 Hz); per-mode passband center (CW→pitch, SSB/DATA→1500);
+bandwidth carried across A<>B swap; and audio devices persisted by name. See the
+release-candidate entries below for the detailed history.
+
+## [1.0.0rc12] - 2026-12-17
+
+Changed
+- **Per-mode default bandwidths updated and now remembered.** Defaults are CW
+  450 Hz, SSB 2800 Hz, DATA 4000 Hz. The last bandwidth used in a mode is now
+  remembered (persisted) and restored when you return to that mode; the default
+  applies only the first time.
+- **Per-mode passband center (IS).** On a mode change the center returns to its
+  canonical value: the CW sidetone pitch for CW, 1500 Hz for SSB and DATA (AM/FM
+  left alone).
+- **A<>B swap now carries bandwidth.** Swapping (and A→B / B→A copy) moves each
+  VFO's actual bandwidth with its mode. The bandwidth (and center) for VFO A are
+  applied only once the radio confirms the mode change, so the K3's own per-mode
+  filter recall and the mode re-assert retries can no longer clobber them.
+- **Sidetone Monitor level is now a perceptual (≈log) taper** over ~40 dB, so the
+  slider rises evenly to the ear and a mid setting is comfortable rather than near
+  full. (A linear amplitude slider made the HaliKey monitor jump to very loud.)
+- **Audio devices persist by name.** The selected input/output devices are saved
+  and matched by name on startup, so the same physical devices are reselected even
+  when the system reorders device indices between runs.
+
+Removed
+- **The keying data capture ("Log keying (debug)") and `analyze_keying.py`.** The
+  keyer timing is confirmed textbook, so the diagnostic capture is gone.
+
+## [1.0.0rc11] - 2026-12-17
+
+Changed
+- **Even local sidetone timing.** The sidetone element spacing could sound
+  slightly uneven even though the radio keying was textbook, because the keyer
+  flipped the tone on/off whenever its thread woke and the audio callback then
+  snapped that edge to the next buffer block (up to one block of jitter). Each
+  sidetone edge now carries the keyer's exact intended time -- the same stamp the
+  radio edges use -- and the audio callback renders it at the precise sample,
+  anchored to the sound card's own (rock-steady) frame clock, with a small fixed
+  look-ahead so no edge is ever forced to a block boundary. Headless simulation
+  with deliberately jittered key() timing shows the gap spacing now has zero
+  variance (as even as the radio keying); a ~4 ms click-free attack/decay is kept.
+  The stream also now asks PortAudio for low latency (smaller blocks). This is a
+  local-audio change only; the keyed output to the radio is unchanged.
+
+## [1.0.0rc10] - 2026-12-17
+
+Added
+- **Keying trace now captures the keyed output of ANY device, for comparison.**
+  "Log keying" previously only traced the HaliKey software keyer. The key edges
+  sent to the radio are now logged at one common point, so a Vail/W7DA adapter
+  (which keys itself in hardware) is captured the same way -- letting you compare
+  its element lengths and spacing against the HaliKey's. Each capture is written
+  to a per-device file (e.g. `~/k3panel-keying-Vail-Adapter.log`,
+  `~/k3panel-keying-HaliKey.log`). For the HaliKey the raw paddle events are also
+  logged, so input and output appear together.
+- **`analyze_keying.py`** -- a small standalone tool that reads a keying log and
+  reports dit/dah mark lengths, inter-element gap, the dah:dit and gap:dit ratios,
+  and effective WPM (with the spread, so you can see how even each keyer is). Run
+  it on a Vail log and a HaliKey log and compare the numbers directly.
+
+## [1.0.0rc9] - 2026-12-17
+
+Added
+- **Weight control** (CW window -> Keying device). The keyer trace confirmed the
+  timing is now exactly standard (at 27 WPM: 44.4 ms dit, 133.3 ms dah, 44.4 ms
+  spaces -- textbook 3:1 / 1:1). "Feels heavy/long" versus the earlier builds is
+  because those ran ~5 WPM fast; true 27 is simply slower. Weight lets you shape
+  the mark/space balance to taste without changing WPM: below 1.00 lightens the
+  marks and opens the spaces, above 1.00 fattens the marks and tightens the
+  spaces (1.00 = standard).
+
+Changed
+- **The connect-time AF-gain nudge happens later and is more pronounced.** It was
+  firing 0.6 s after connect -- before the RRC/K3 audio was actually streaming, so
+  it did nothing. It now fires at 2 s and again at 3.5 s, with a larger move, so
+  receive audio comes up on its own.
+
+Notes
+- If the overall speed now feels slower than you're used to, that's the corrected
+  calibration -- set a WPM a few higher (you were likely running your other apps
+  faster than 27). K4Companion/FT-991a at the same WPM and weight produce the same
+  spacing k3panel does now.
+
+## [1.0.0rc8] - 2026-12-17
+
+Fixed
+- **Keying ran ~3-5 WPM fast** (27 sounded like ~32). The keyer used a
+  1000/wpm unit; it now uses standard PARIS 1200/wpm, so the set speed is the
+  true speed. The keying packet's dit-ms field matches.
+- **Uneven rhythm (marks longer than gaps) and the slight speed wander.** The
+  key-up was sent a few ms late by thread scheduling while the next key-down
+  landed on the grid, so marks came out long and gaps short. Every edge now
+  carries its intended grid time, so marks and gaps are exact -- measured
+  44.44 ms each at 27 WPM with 0.000 ms spread. This even timing, plus the
+  slower (correct) speed widening the iambic memory windows, should also cut the
+  "dropped element" feel on squeezes.
+- **Sidetone was less crisp after rc7.** Removing the fixed audio blocksize (to
+  let it open on the speaker) made the on/off ramp span a whole, larger block.
+  The ramp is now a fixed ~4 ms regardless of block size: click-free but sharp.
+
+Notes
+- If any element drops remain, turn on "Log keying (debug)", send a known input
+  (e.g. hold the dit paddle for a slow count of five, then send `5H3DX`), turn it
+  off, and send the log -- it will show exactly which paddle event produced no
+  element.
+
+## [1.0.0rc7] - 2026-12-17
+
+Fixed
+- **Keyer sidetone lost when switching the output device, not restored on
+  switching back, and absent entirely after restarting on the speaker.** Three
+  causes: (1) the sidetone stream used a fixed small blocksize that the built-in
+  speaker rejected -- it now opens the way SpotTone does (no fixed blocksize) and
+  falls back across device/rate options, so it opens on the speaker too; (2) the
+  keyer was calling the original sidetone object, so after a rebuild it keyed a
+  closed stream -- the keyer now routes sidetone through the panel, so a rebuild
+  is transparent; (3) the rebuild was skipped whenever the current stream was
+  absent, so one failed open left it off for good -- it now rebuilds from a
+  "wanted" flag and recovers.
+
+Added
+- **Receive audio comes up on connect without touching the volume slider.** After
+  the radio connects, the AF gain is nudged a few counts and returned to the set
+  level, which "moves" the control the way the RRC/K3 needs to start passing
+  receive audio -- so you no longer have to wiggle the slider by hand.
+
+Notes
+- The occasional clicks in the received audio (not the sidetone) are the receive
+  stream recovering; that is separate from keying and can be chased next if you'd
+  like.
+
+## [1.0.0rc6] - 2026-12-17
+
+Fixed
+- **Dot stutter / hesitation (worst going from a dah into dits) and a slight
+  speed wander in long dit runs.** rc5 paced elements with plain sleeps, so the
+  work done between elements (choosing the next element, the lock) stretched the
+  gap by a variable amount. Elements are now placed on an absolute perf_counter
+  grid with a busy-spin wait, so each mark and gap lands on an exact time no
+  matter how long the between-element work takes. Measured mark/gap jitter is now
+  ~0.05 ms even across dah->dit transitions. Edges are still delivered in real
+  time (not ahead), as the Test Key does.
+- **The keyer sidetone stayed on the old output device when you switched outputs**
+  (e.g. radio audio followed to the speaker but the sidetone stayed in the
+  headphones). Changing the output device now moves the sidetone with it.
+
+Added
+- **"Log keying (debug)" checkbox** (CW window -> Keying device). It writes a
+  timestamped trace of every paddle event and every CW element edge to
+  `~/k3panel-keying.log`, so a stutter can be captured and diagnosed. Turn it on,
+  reproduce the problem, turn it off, and the file holds exactly what the paddles
+  did and what the keyer produced.
+
+## [1.0.0rc5] - 2026-12-17
+
+Fixed
+- **Dropped dits and a delayed first element, after studying how the HaliKey
+  actually behaves (from the working FT-991a-Companion).** Three real causes:
+  - **A MIDI note-on was being read as a key-up when its velocity was 0.** On a
+    HaliKey the note-on velocity carries the device's own timing, and 0 just
+    means "no timing" -- it is still a key-down. Reading it as an up dropped
+    elements. A note-on is now always a key-down; only a real note-off (0x80) is
+    an up, guarded so an up counts only after its matching down. Events in the
+    first 0.5 s after the port opens are ignored (some devices replay old events
+    on connect).
+  - **Edges were being sent ahead of time with future timestamps**, which the
+    RemoteRig box could render as merged or missing elements. Elements are now
+    delivered in real time with plain sleeps -- exactly the scheme the Test Key
+    uses to key this box reliably -- at the box's own 1000/wpm unit.
+  - **The first element waited for the keyer thread to wake.** A burst's first
+    key-down is now placed on the paddle's own callback thread, so the key speaks
+    immediately (measured ~0.01 ms), with the keyer thread taking over the
+    element's length.
+- Held-dit streams are now continuous and rock-steady (measured mark/gap jitter
+  ~0.04 ms at 35 WPM) with no dropped or spurious elements.
+
+## [1.0.0rc4] - 2026-12-17
+
+Fixed
+- **Dropped dits / dit stream stalling / a character coming apart (V heard as
+  "E A", a held dit run stopping after a couple of dots).** Two causes:
+  - The keyer thread read the paddle-event history without the lock the MIDI
+    callback writes it under. A read landing while an event was appended could
+    raise, and nothing caught it, so the keyer thread died and keying stopped
+    until the device was re-selected. Paddle reads are now snapshotted under the
+    lock, and a burst can no longer kill the thread — any error ends the burst
+    with the key up and waits for the next paddle event.
+  - Both edges of an element were sent at once (the up edge stamped in the
+    future), which the RemoteRig box could render as a merged or too-short pulse.
+    Each edge is now delivered at its real moment — the way the straight key and
+    Test Key already key the box reliably — while still carrying its exact
+    intended timestamp, so spacing stays jitter-proof.
+
+## [1.0.0rc3] - 2026-12-17
+
+Changed
+- **CW keying edges are now stamped with their INTENDED time, not the time the
+  packet is sent** (`RrcLink.cw_key(down, at=...)`). The RemoteRig box reproduces
+  element spacing from the edge timestamps, so stamping send-time meant every
+  scheduler hiccup on this computer became an on-air timing error — the "stutter"
+  and uneven gaps. Each element's length and the gap after it are now exact at the
+  box regardless of how this side is scheduled.
+- **Reworked the iambic keyer on the model proven in FT-991a-Companion** (iambic
+  logic after W7DA's K4Companion):
+  - both edges of an element are sent the moment it is chosen, each carrying its
+    true intended time, so a stall after the element is chosen cannot disturb it;
+  - a burst's first element is chosen and keyed immediately, so the paddle speaks
+    at once (no first-element lag);
+  - the local sidetone is paced with a busy-spin `sleep_until` that defeats OS
+    timer coalescing, so its edges stay crisp;
+  - the dit-memory delay window and timestamp-based element decisions (kept from
+    rc2) prevent spurious extra elements.
+- **Lowered the thread switch interval to 0.5 ms** (`sys.setswitchinterval`),
+  matching FT-991a-Companion, so the keyer thread is scheduled promptly.
+
+## [1.0.0rc2] - 2026-12-16
+
+Changed
+- **Rewrote the software iambic keyer for low latency and correct iambic timing**
+  (patterned on W7DA's K4Companion keyer). The previous version polled paddle
+  state in a tight loop, which was heard as latency and produced spurious extra
+  elements (a sent "V" coming out "...-.-"). The keyer now:
+  - decides each element from paddle **timestamps**, read once as of the moment
+    the decision is due, with a short history so a late MIDI delivery is credited
+    to the instant it really happened — this is what stops a tap bleeding into
+    the wrong element;
+  - applies a dit-memory delay window so a sloppy squeeze release no longer
+    appends an unwanted element;
+  - times each element and gap on an absolute `perf_counter` grid, so timing
+    never drifts;
+  - places a burst's first key-down immediately on the paddle's own callback
+    thread, so the key speaks without waiting for the keyer thread;
+  - supports Plain Iambic, Iambic A, Iambic B, and Ultimatic.
+- **Lowered the Python thread switch interval to 1 ms** (`sys.setswitchinterval`),
+  so the keyer thread is not held off the CPU for up to 5 ms at a time by the GUI,
+  audio, or link threads. This is the main cure for keying latency/jitter.
+
+## [1.0.0rc1] - 2026-12-16
+
+Added
+- **Software iambic keyer for the HaliKey (and any raw-paddle MIDI device).**
+  The HaliKey has no keyer of its own — it just reports each contact opening and
+  closing — so a paddle previously only keyed the transmitter briefly instead of
+  sending dits and dahs. k3panel now generates the elements itself: the dit/dah
+  contacts (notes 20/21) drive a software iambic keyer (Iambic A, Iambic B, or
+  Ultimatic; "Swap paddles" flips dit/dah) that sends correctly-timed CW over
+  RemoteRig; the straight-key contact (note 30) still keys directly, and note 31
+  is PTT. Other modes (cootie/straight/bug) key the contacts directly.
+- **Local keyer sidetone.** A low-latency sidetone generated on the computer so
+  you can hear your own sending immediately, instead of relying on the K3's
+  laggy over-the-link monitor. Level follows the Sidetone slider (0 = off),
+  pitch tracks the K3's CW pitch. With it on, "Mute monitor" silences the K3's
+  own tone so you hear only the clean local one.
+
+## [1.0.0rc0] - 2026-12-15
+
+Added
+- **MIDI keying support for the HaliKey.** Select "HaliKey" as the keying device
+  (CW window → Keying device) and pick its MIDI port. The key/paddle contacts
+  (notes 20/21/30) are forwarded as real-time CW edges over RemoteRig, and the
+  PTT contact (note 31) is routed to the radio's PTT rather than keying CW. (The
+  generic MIDI/Vail keyer paths are unchanged.) The HaliKey has no local
+  sidetone, so "Mute monitor" is left off for it — the K3's monitor is your only
+  sidetone over the link.
+
+Changed
+- **Power and ALC meters now move smoothly** instead of jumping between the
+  K3's coarse, intermittently-polled bargraph samples. The bars ease toward each
+  new reading (rising a little faster than they fall, like a real meter) at the
+  finer internal resolution, and ease back down to idle at key-up.
+
+Build
+- CI version detection now reads the full `__version__` string, so pre-release
+  suffixes like `rc0` are preserved in build/installer naming instead of being
+  truncated.
 
 ## [0.9.9a] - 2026-12-14
 
