@@ -23,8 +23,10 @@ jobs:
       - id: v
         shell: bash
         run: |
+          # Take the whole quoted __version__ value verbatim so pre-release
+          # suffixes survive (e.g. 1.0.0rc0, 0.9.9a) instead of being truncated.
           ver=$(grep -oE "__version__[[:space:]]*=[[:space:]]*'[^']+'" k3panel.py \
-                | grep -oE "[0-9]+\.[0-9]+\.[0-9]+[a-z]?" | head -1)
+                | head -1 | sed -E "s/.*'([^']+)'.*/\1/")
           echo "version=$ver" >> "$GITHUB_OUTPUT"
           if git ls-remote --exit-code --tags origin "refs/tags/v$ver" >/dev/null 2>&1; then
             echo "tag_exists=true" >> "$GITHUB_OUTPUT"
@@ -90,6 +92,16 @@ jobs:
           python -m pip install -r build/requirements.txt
       - name: Build
         run: python -m PyInstaller --noconfirm --clean build/k3panel.spec
+      - name: Ad-hoc code-sign the app
+        # Free, no Apple Developer ID: sign the whole bundle (app + bundled
+        # Python framework and dylibs) with the ad-hoc identity "-". This is
+        # required for the binaries to run on Apple Silicon, and signing the
+        # bundle in one pass stops Gatekeeper prompting once per unsigned nested
+        # binary. It does NOT notarize -- users still clear quarantine / "Open
+        # Anyway" once -- but it collapses the repeated prompts into one step.
+        run: |
+          codesign --force --deep --timestamp=none -s - dist/k3panel.app
+          codesign --verify --deep --strict --verbose=2 dist/k3panel.app
       - name: Make DMG
         run: |
           mkdir -p dmg-stage

@@ -245,6 +245,12 @@ class RrcLink:
         self._tx_log_t = 0.0
         self.cw_seq = 0
         self.t0 = time.monotonic()
+        # Keying edges are timestamped on the perf_counter clock, so a software
+        # keyer can stamp each edge with its INTENDED time (the element grid)
+        # rather than the time Python happened to send the packet. The box
+        # reproduces the spacing from the stamps, so scheduler jitter on the send
+        # side never reaches the air.
+        self.t0_perf = time.perf_counter()
         self.cw_wpm = 20     # keyer speed used in the channel-05 keying fields
         self.codec = 'L16'   # audio codec to match the RRC box (see CODECS)
         self._rtp_logged = 0 # how many mismatched RTP formats we've warned about
@@ -484,20 +490,24 @@ class RrcLink:
             self.panel(f'{letter}{knob}{"" if k == 1 else k};')
             n -= k
 
-    def cw_key(self, down):
+    def cw_key(self, down, at=None):
         """Send one CW keying edge on channel 05, in the RemoteRig control-box
         format captured from a real keying session:
 
             [0x05][uint32 LE ms][key: 1=down/0=up][wpm][dit_ms][seq]
 
-        ms is a monotonic timestamp -- the radio reproduces the keying from the
-        deltas between edges. wpm and dit_ms (= 1000 // wpm, e.g. 15 WPM -> 66)
-        track the keyer speed; seq is a 1-byte counter that wraps at 256.
+        ms is a timestamp -- the box reproduces the keying from the deltas between
+        edges. `at` is the edge's INTENDED time on the perf_counter clock (what a
+        software keyer schedules it for); when given, the element's spacing is set
+        by that, not by when this call runs, so send-side jitter never reaches the
+        air. Omitted, the edge is stamped now (straight key / real-time keying).
+        wpm and dit_ms track the keyer speed; seq wraps at 256.
         """
         self.cw_seq = (self.cw_seq + 1) & 0xff
-        ms = int((time.monotonic() - self.t0) * 1000) & 0xffffffff
+        t = time.perf_counter() if at is None else at
+        ms = int((t - self.t0_perf) * 1000) & 0xffffffff
         wpm = max(5, min(99, int(self.cw_wpm)))
-        dit = max(1, min(255, 1000 // wpm))
+        dit = max(1, min(255, 1200 // wpm))      # PARIS: dit ms = 1200/wpm (true WPM)
         self.cmd_send(CH_CW, struct.pack('<IBBBB', ms, 1 if down else 0, wpm, dit, self.cw_seq))
 
     def _handle_cmd(self, data):
