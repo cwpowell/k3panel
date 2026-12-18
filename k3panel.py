@@ -57,7 +57,7 @@ from PyQt6.QtWidgets import (                                      # noqa: E402
 
 # Single source of truth for the app version. The window title shows it, the
 # Server tab shows it, and the build scripts read it from here (see build/).
-__version__ = '1.1rc0'
+__version__ = '1.2rc0'
 
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
