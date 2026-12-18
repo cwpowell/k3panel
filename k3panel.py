@@ -57,7 +57,7 @@ from PyQt6.QtWidgets import (                                      # noqa: E402
 
 # Single source of truth for the app version. The window title shows it, the
 # Server tab shows it, and the build scripts read it from here (see build/).
-__version__ = '1.0'
+__version__ = '1.1rc0'
 
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
@@ -580,6 +580,15 @@ class K3Radio(QObject):
             except (ValueError, TypeError):
                 pass
 
+    def set_cw_key_delay(self, ms):
+        """Set the radio-end keying jitter-buffer depth (ms) sent in every channel-05
+        keying packet -- the software equivalent of the control RRC's 'Key delay'."""
+        if self.link:
+            try:
+                self.link.set_cw_key_delay(ms)
+            except (ValueError, TypeError, AttributeError):
+                pass
+
     def close(self):
         if self.link:
             try:
@@ -690,6 +699,12 @@ class K3Panel(QWidget):
             self._cw_wpm = int(self.settings.value('cw_wpm', 26))   # keyer speed, persisted
         except (ValueError, TypeError):
             self._cw_wpm = 26
+        try:
+            # Radio-end keying jitter buffer (ms), persisted. 100 is a safe default
+            # for a remote link; raise it if CW garbles, lower it for less latency.
+            self._cw_key_delay = max(0, min(250, int(self.settings.value('cw_key_delay', 100))))
+        except (ValueError, TypeError):
+            self._cw_key_delay = 100
         # TX metering state machine. We DWELL on one meter (TM0=power, TM1=ALC)
         # for several ticks and ignore BG for a few ticks after each TM switch,
         # so a slow BG reply from a long-haul remote link can't be routed to the
@@ -1383,9 +1398,14 @@ class K3Panel(QWidget):
         self.in_combo.activated.connect(lambda _i: self._apply_audio())
         apply_btn = QPushButton('Apply'); apply_btn.setToolTip('Reopen audio with the selected devices/latency.')
         apply_btn.clicked.connect(self._apply_audio)
+        rescan_btn = QPushButton('Rescan')
+        rescan_btn.setToolTip('Re-detect audio devices added after startup (e.g. headphones '
+                              'plugged in later). Briefly reopens audio.')
+        rescan_btn.clicked.connect(self._rescan_audio_devices)
         dg.addWidget(QLabel('Output (speaker)'), 0, 0); dg.addWidget(self.out_combo, 0, 1)
         dg.addWidget(QLabel('Input (mic)'), 1, 0); dg.addWidget(self.in_combo, 1, 1)
-        dg.addWidget(apply_btn, 2, 1)
+        btnrow = QHBoxLayout(); btnrow.addWidget(rescan_btn); btnrow.addWidget(apply_btn)
+        dg.addLayout(btnrow, 2, 1)
         self.dev_lbl = QLabel('In use → (connect to start audio)')
         self.dev_lbl.setStyleSheet('color: gray;'); self.dev_lbl.setWordWrap(True)
         dg.addWidget(self.dev_lbl, 3, 0, 1, 2)
@@ -1805,6 +1825,7 @@ class K3Panel(QWidget):
         s.setValue('pw', self.pw_edit.text())
         s.setValue('atu_inline', self._atu_inline)
         s.setValue('cw_wpm', self._cw_wpm)
+        s.setValue('cw_key_delay', self._cw_key_delay)
         s.setValue('af', self.af.value())
         od = self.out_combo.currentData(); idv = self.in_combo.currentData()
         s.setValue('out_device', od if od is not None else -1)
@@ -2411,6 +2432,57 @@ class K3Panel(QWidget):
         if self._sidetone_wanted:
             self._build_sidetone()
 
+    def _rescan_audio_devices(self):
+        """Re-enumerate audio devices so ones plugged in after startup (e.g.
+        headphones) show up, without restarting the app. PortAudio caches its device
+        list at init, so the only way to see new devices is to tear PortAudio down
+        and bring it back up -- which invalidates every open audio stream. So we stop
+        the radio audio, the keyer sidetone and the spot tone first, re-init, refresh
+        the dropdowns (keeping the current pick by name), then restore the streams."""
+        try:
+            import sounddevice as sd
+        except Exception:
+            self.status.setText('Audio rescan unavailable (sounddevice not installed).')
+            return
+        out_name = self._combo_dev_name(self.out_combo)
+        in_name = self._combo_dev_name(self.in_combo)
+        had_audio = self.audio is not None
+        want_sidetone = self._sidetone_wanted
+        # Stop everything using PortAudio before the re-init.
+        if self.spot is not None:
+            try: self.spot.stop()
+            except Exception: pass
+            self.spot = None
+            if hasattr(self, 'spot_btn'):
+                self.spot_btn.blockSignals(True); self.spot_btn.setChecked(False)
+                self.spot_btn.blockSignals(False)
+        if self._sidetone is not None:
+            self._sidetone.stop(); self._sidetone = None
+        if self.audio is not None:
+            self.audio.close(); self.audio = None
+        # Tear PortAudio down and back up so query_devices() sees new hardware.
+        try:
+            sd._terminate(); sd._initialize()
+        except Exception as e:
+            self.status.setText(f'Audio rescan: device list may be stale ({e}).')
+        # Repopulate the dropdowns, preserving the current selection by name.
+        ins, outs = list_audio_devices()
+        for combo, devs, name in ((self.out_combo, outs, out_name),
+                                  (self.in_combo, ins, in_name)):
+            combo.blockSignals(True)
+            combo.clear(); combo.addItem('System default', None)
+            for idx, nm in devs:
+                combo.addItem(f'{idx}: {nm}', idx)
+            combo.blockSignals(False)
+            self._restore_combo_by_name(combo, name)
+        # Restore the streams that were running.
+        if had_audio and self.radio.connected:
+            self._make_audio()
+        if want_sidetone:
+            self._build_sidetone()
+        self.status.setText('Audio devices rescanned.')
+        self._show_audio_devices()
+
     def _resync_audio(self):
         """Re-establish the RemoteRig audio session (a fresh SIP INVITE), the way
         a disconnect/reconnect does -- but in one click and WITHOUT dropping the
@@ -2508,6 +2580,7 @@ class K3Panel(QWidget):
             QTimer.singleShot(3500, self._kick_af_gain)
             self.radio.send(f'KS{self._cw_wpm:03d};')      # restore last keyer speed
             self.radio.set_cw_wpm(self._cw_wpm)            # seed the channel-05 keying speed
+            self.radio.set_cw_key_delay(self._cw_key_delay)  # seed the keying jitter buffer
             # re-apply the sidetone mute if a keyer is active and it is wanted
             if (self.keyer is not None and self.cw_macros is not None
                     and self.cw_macros.mute_remote.isChecked()):
@@ -3020,11 +3093,38 @@ class CWMacros(QWidget):
         self.keydev_st.sliderReleased.connect(self._on_keyer_sidetone)
         kgl.addWidget(self.keydev_st, r, 1)
         self.mute_remote = QCheckBox('Mute monitor')
-        self.mute_remote.setToolTip('Silence the K3\'s own (laggy) sidetone while a keyer '
-                                    'is active, so you hear only the adapter\'s local tone.')
+        self.mute_remote.setToolTip("Mutes the K3's internal sidetone (its own CW monitor, "
+                                    "sent back over the link) by setting ML to 0, so you hear "
+                                    "only the local tone. No effect if that monitor isn't "
+                                    "carried back to you.")
         self.mute_remote.setChecked(self.s.value('keydev_mute_remote', 'true') == 'true')
         self.mute_remote.toggled.connect(self._on_mute_remote_toggled)
         kgl.addWidget(self.mute_remote, r, 2)
+
+        r += 1
+        self.keydev_comp_sidetone = QCheckBox('Computer sidetone (Vail Audio)')
+        self.keydev_comp_sidetone.setToolTip(
+            "Vail AUDIO adapter only: mute the adapter's own internal sidetone and use "
+            "the computer-generated one instead (as HaliKey and the plain Vail Adapter "
+            "do), routed to your selected output and following the Sidetone slider. "
+            "Other devices ignore this.")
+        self.keydev_comp_sidetone.setChecked(self.s.value('keydev_comp_sidetone', 'false') == 'true')
+        self.keydev_comp_sidetone.toggled.connect(self._on_comp_sidetone_toggled)
+        kgl.addWidget(self.keydev_comp_sidetone, r, 0, 1, 3)
+
+        r += 1
+        kgl.addWidget(QLabel('Key delay'), r, 0)
+        self.key_delay = QSpinBox(); self.key_delay.setRange(0, 250); self.key_delay.setSingleStep(5)
+        self.key_delay.setSuffix(' ms')
+        self.key_delay.setValue(getattr(self.panel, '_cw_key_delay', 100))
+        self.key_delay.setToolTip('Radio-end keying jitter buffer (sent in every keying packet, '
+                                  'like the control RRC\'s "Key delay"). Higher = more tolerance '
+                                  'for network jitter (cleaner CW on a poor link) at the cost of '
+                                  'more delay before the radio keys. Raise it if CW is garbled; '
+                                  '~100 ms is a good start for a remote link, 0 needs a near-perfect '
+                                  'connection. Applies to all keying (paddle, Vail, Test Key).')
+        self.key_delay.valueChanged.connect(self._on_key_delay)
+        kgl.addWidget(self.key_delay, r, 1)
 
         r += 1
         self.testkey_btn = QPushButton('Test Key')
@@ -3094,6 +3194,11 @@ class CWMacros(QWidget):
 
         is_vail = typ.startswith('Vail')
         is_halikey = (typ == 'HaliKey')
+        # The Vail AUDIO adapter normally makes its sidetone in hardware; the operator
+        # can instead opt for the computer-generated one (its internal tone is then
+        # muted via CC64=0). The plain Vail Adapter always uses the computer tone.
+        vail_audio_computer = (typ == 'Vail Audio Adapter'
+                               and self.keydev_comp_sidetone.isChecked())
 
         if is_halikey:
             # The HaliKey is a raw contact->MIDI interface with no keyer of its own.
@@ -3119,13 +3224,30 @@ class CWMacros(QWidget):
                                     on_ptt=panel.sig_midi_ptt.emit, ptt_note=31,
                                     on_dit=iamb.set_dit, on_dah=iamb.set_dah,
                                     dit_note=dit_n, dah_note=dah_n)
+        elif typ == 'Vail Adapter' or vail_audio_computer:
+            # The adapter keys over MIDI (it runs its own iambic and sends one note
+            # per element). Add the SAME local, low-latency sidetone as HaliKey by
+            # wrapping the key edge to also drive it. The plain Vail Adapter has no
+            # audio out (only a piezo) so this is its only monitor; the Vail AUDIO
+            # adapter reaches here only when the operator chose "computer sidetone",
+            # and its internal tone is muted below (k.sidetone_level = 0). Either way
+            # the adapter still keys itself and handles speed/pitch over MIDI as before.
+            panel.start_sidetone(self._sidetone_frac(), self._k3_pitch_hz())
+            _tone = panel.sidetone_key             # indirect: survives a sidetone rebuild
+
+            def keyed(down, _t=_tone):             # key the radio + the local sidetone
+                panel.radio.cw_key(down); _t(down)
+
+            k = vailkeyer.MidiKeyer(on_key=keyed, log=self._keyer_status)
         else:
             k = vailkeyer.MidiKeyer(on_key=panel.radio.cw_key, log=self._keyer_status)
         k.wpm = self.cur_wpm()
         k.pitch_hz = self._k3_pitch_hz()
         k.keyer_mode = self.keydev_mode.currentText()
         k.paddles_reversed = self.keydev_swap.isChecked()
-        k.sidetone_level = self.keydev_st.value() / 100.0
+        # Vail Audio in computer-sidetone mode: silence its internal tone (CC64=0) so
+        # you don't hear both. Otherwise the slider sets the adapter's own tone level.
+        k.sidetone_level = 0.0 if vail_audio_computer else self.keydev_st.value() / 100.0
         if not k.open(port, is_vail=is_vail):
             panel.keyer = None
             panel.stop_software_keyer()
@@ -3134,6 +3256,19 @@ class CWMacros(QWidget):
         if typ == 'Vail Adapter' and k.keyer_mode == 'Passthrough':
             self._keyer_status('Passthrough needs an app-side keyer (not yet available); '
                                'pick a keyer mode so the adapter keys itself.')
+        elif typ == 'Vail Adapter':
+            self._keyer_status(f'Vail Adapter: adapter keys itself ({self.keydev_mode.currentText()}); '
+                               'local sidetone follows the Sidetone slider (0 = off). The adapter\'s '
+                               'own piezo is separate and unaffected.')
+        elif typ == 'Vail Audio Adapter':
+            if vail_audio_computer:
+                self._keyer_status('Vail Audio Adapter: internal sidetone muted; using the '
+                                   'computer sidetone (follows the Sidetone slider, 0 = off). '
+                                   'Uncheck "Computer sidetone" to return to the adapter\'s own tone.')
+            else:
+                self._keyer_status('Vail Audio Adapter: using its internal (hardware) sidetone, '
+                                   'set by the Sidetone slider. Check "Computer sidetone" to use '
+                                   'the computer-generated tone instead.')
         if is_halikey:
             if panel._iambic is not None and panel._iambic.mode == 'direct':
                 self._keyer_status('HaliKey: both paddle contacts key directly (cootie/straight). '
@@ -3179,15 +3314,38 @@ class CWMacros(QWidget):
         perceptual taper)."""
         return self.keydev_st.value() / 100.0
 
+    def _uses_local_sidetone(self):
+        """Devices whose sidetone is generated locally on the computer: HaliKey, the
+        plain Vail Adapter, and the Vail AUDIO adapter when the operator has chosen
+        the computer sidetone. For these the slider drives the local Sidetone. A Vail
+        Audio adapter on its default (internal) tone sets the hardware level over MIDI
+        instead, and Generic MIDI has none -- neither is touched here."""
+        typ = self.keydev_type.currentText()
+        if typ in ('HaliKey', 'Vail Adapter'):
+            return True
+        return typ == 'Vail Audio Adapter' and self.keydev_comp_sidetone.isChecked()
+
     def _on_keyer_sidetone(self):
         v = self.keydev_st.value()
         self.s.setValue('keydev_sidetone', v); self.s.sync()
-        if self.keydev_type.currentText() == 'HaliKey':
+        if self._uses_local_sidetone():
             # Rebuild/adjust the local sidetone (handles off->on, on->off, level).
             self.panel.start_sidetone(v / 100.0, self._k3_pitch_hz())
             return
         if self.panel.keyer is not None:
             self.panel.keyer.set_sidetone_level(_audio_taper(v / 100.0))
+
+    def _on_key_delay(self, ms):
+        self.panel._cw_key_delay = int(ms)
+        self.s.setValue('cw_key_delay', int(ms)); self.s.sync()
+        self.panel.radio.set_cw_key_delay(int(ms))   # live: applies to the next keyed edge
+
+    def _on_comp_sidetone_toggled(self, on):
+        self.s.setValue('keydev_comp_sidetone', 'true' if on else 'false'); self.s.sync()
+        # Only the Vail Audio adapter is affected; rebuild it so the sidetone source
+        # switches cleanly (internal tone muted/restored, local tone started/stopped).
+        if self.keydev_type.currentText() == 'Vail Audio Adapter':
+            self._apply_keyer()
 
     def _on_mute_remote_toggled(self, on):
         self.s.setValue('keydev_mute_remote', 'true' if on else 'false'); self.s.sync()

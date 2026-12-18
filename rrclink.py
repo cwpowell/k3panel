@@ -252,6 +252,7 @@ class RrcLink:
         # side never reaches the air.
         self.t0_perf = time.perf_counter()
         self.cw_wpm = 20     # keyer speed used in the channel-05 keying fields
+        self.cw_key_delay_ms = 100   # radio-end keying jitter-buffer depth (see cw_key)
         self.codec = 'L16'   # audio codec to match the RRC box (see CODECS)
         self._rtp_logged = 0 # how many mismatched RTP formats we've warned about
         self._rx_confirmed = False   # logged the first good audio packet yet?
@@ -491,24 +492,39 @@ class RrcLink:
             n -= k
 
     def cw_key(self, down, at=None):
-        """Send one CW keying edge on channel 05, in the RemoteRig control-box
-        format captured from a real keying session:
+        """Send one CW keying edge on channel 05, in the EXACT 18-byte wire format a
+        real RRC control box sends (decoded from captures of a hardware control RRC
+        at Key-delay 15/30/100):
 
-            [0x05][uint32 LE ms][key: 1=down/0=up][wpm][dit_ms][seq]
+            [0x05][uint32 LE ms][key 1=down/0=up][key_delay ms][dit ms][seq u16 LE][8x 0x00]
 
-        ms is a timestamp -- the box reproduces the keying from the deltas between
-        edges. `at` is the edge's INTENDED time on the perf_counter clock (what a
-        software keyer schedules it for); when given, the element's spacing is set
-        by that, not by when this call runs, so send-side jitter never reaches the
-        air. Omitted, the edge is stamped now (straight key / real-time keying).
-        wpm and dit_ms track the keyer speed; seq wraps at 256.
+        * ms      -- edge timestamp, stamped at ACTUAL send time (the box keys from
+                     real arrival cadence; the dMs between edges tracks wall-clock).
+        * key_delay-- THE radio-end keying jitter buffer, in ms, sent literally. This
+                     is the byte that was wrong: the regression at 4ef6526 put `wpm`
+                     here, so the buffer depth was tied to speed instead of being the
+                     operator's Key-delay. A real control RRC sends the configured
+                     Key-delay here (15/30/100 -> 0x0f/0x1e/0x64). Too small a value
+                     garbles CW on any network jitter; this is now configurable
+                     (cw_key_delay_ms) exactly like the hardware box's Key-delay.
+        * dit     -- element length in ms (1200/wpm, PARIS), the speed hint.
+        * seq     -- 16-bit incrementing counter; then 8 zero pad bytes.
+
+        `at` is accepted for API compatibility (the LOCAL sidetone uses it for even
+        monitor timing) but is NOT used for the wire timestamp.
         """
-        self.cw_seq = (self.cw_seq + 1) & 0xff
-        t = time.perf_counter() if at is None else at
-        ms = int((t - self.t0_perf) * 1000) & 0xffffffff
+        self.cw_seq = (self.cw_seq + 1) & 0xffff
+        ms = int((time.perf_counter() - self.t0_perf) * 1000) & 0xffffffff
         wpm = max(5, min(99, int(self.cw_wpm)))
-        dit = max(1, min(255, 1200 // wpm))      # PARIS: dit ms = 1200/wpm (true WPM)
-        self.cmd_send(CH_CW, struct.pack('<IBBBB', ms, 1 if down else 0, wpm, dit, self.cw_seq))
+        dit = max(1, min(255, 1200 // wpm))
+        kd = max(0, min(255, int(self.cw_key_delay_ms)))
+        payload = struct.pack('<IBBBH', ms, 1 if down else 0, kd, dit, self.cw_seq) + b'\x00' * 8
+        self.cmd_send(CH_CW, payload)
+
+    def set_cw_key_delay(self, ms):
+        """Set the radio-end keying jitter-buffer depth (ms) sent in every keying
+        packet -- the software equivalent of the control RRC's 'Key delay'."""
+        self.cw_key_delay_ms = max(0, min(255, int(ms)))
 
     def _handle_cmd(self, data):
         if not data:

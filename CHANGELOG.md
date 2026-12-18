@@ -6,6 +6,56 @@ release candidates tested on the dev branch (1.1rc0). The running version is sho
 in the window title and on the Server tab, and is the single source in `k3panel.py`
 (`__version__`) that the build scripts read.
 
+## [1.1rc0] - Unreleased
+
+Fixed
+- **Garbled on-air CW (regression since v0.9.1 / commit 4ef6526).** Decoding packet
+  captures of a real hardware control RRC revealed the true channel-05 keying format:
+  `[0x05][u32 LE ms][key][KEY_DELAY ms][dit ms][seq u16][8×0x00]` (18 bytes). The byte
+  after the key bit is the radio-end **keying jitter-buffer depth in milliseconds** —
+  the control RRC's "Key delay" — sent literally (15/30/100 → 0x0f/0x1e/0x64). The
+  regression had put `wpm` in that byte, so the buffer depth was tied to speed and
+  far too small, which garbled CW on any network jitter (the sending-side logs looked
+  textbook because the box reproduces from these bytes, not from what we log). The
+  packet is now built in the exact RRC format with a correct dit, a 16-bit sequence,
+  and the proper padding. (v0.5.0 keyed cleanly only because it happened to hardcode
+  Key delay = 15, which sufficed on a good link.)
+
+Added
+- **"Key delay (ms)" control** (CW window) — the software equivalent of the control
+  RRC's Key delay: sets the radio-end keying jitter buffer sent in every keying
+  packet. Higher = cleaner CW on a jittery/high-latency link at the cost of a little
+  delay before the radio keys; default 100 ms, persisted, applied live to paddle,
+  Vail and Test Key. Raise it if CW garbles, lower it for snappier keying on a good
+  connection.
+
+Added
+- **Rescan audio devices while running.** A "Rescan" button on the Audio tab
+  re-detects audio devices added after startup (e.g. headphones plugged in later),
+  without restarting the app. It re-initializes PortAudio, refreshes the device
+  dropdowns keeping the current selection by name, and restores the radio audio and
+  keyer sidetone. (MIDI ports already rescan live via the ↻ button next to the MIDI
+  port list, so a keyer device swapped in later needs no restart either.)
+
+Changed
+- **Clearer "Mute monitor" tooltip** — it mutes the K3's own internal sidetone (its
+  CW monitor sent back over the link, via ML=0), with a note that it has no effect
+  if that monitor isn't carried back to you.
+
+Added
+- **Local sidetone for the plain Vail Adapter.** The non-audio Vail Adapter keys
+  over MIDI (it runs its own iambic and sends one note per element) but has no
+  audio out, only a piezo. It now gets the same local, low-latency computer
+  sidetone as HaliKey, following the Sidetone Monitor slider (0 = off), so you can
+  monitor your sending without the piezo. The adapter still keys itself and handles
+  speed and pitch over MIDI exactly as before.
+- **"Computer sidetone" option for the Vail Audio Adapter.** A checkbox lets the
+  Vail Audio adapter use the computer-generated sidetone instead of its own internal
+  one — routed to your selected output and following the Sidetone slider, same as
+  HaliKey. When enabled, the adapter's internal tone is muted (CC64 = 0) so you never
+  hear both. Unchecked (the default) keeps the adapter's hardware sidetone exactly as
+  before.
+
 ## [1.0] - 2026-12-17
 
 First stable release. Consolidates the 1.0.0rc0–rc12 work: HaliKey MIDI iambic
