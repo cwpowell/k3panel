@@ -68,6 +68,7 @@ class CatBridge:
         self.log = log
         self.running = False
         self._ptys = []                 # list of master fds
+        self._links = []                # stable symlinks -> the OS-assigned pty names
         self._tcp = None
         self._tcp_clients = []
         self._serials = []              # pyserial ports (for Windows com0com etc.)
@@ -84,7 +85,15 @@ class CatBridge:
         self.running = True
         paths = []
         if HAVE_PTY and n_ptys > 0:
-            for _ in range(n_ptys):
+            # Stable symlinks live here so the path a client points at never changes,
+            # even though the OS hands out a different /dev/ttysNNN each run.
+            link_dir = os.path.join(os.path.expanduser('~'), '.k3panel')
+            try:
+                os.makedirs(link_dir, exist_ok=True)
+            except Exception as e:
+                link_dir = None
+                self.log(f'Could not create link dir: {e}')
+            for idx in range(n_ptys):
                 try:
                     mfd, sfd = pty.openpty()
                     tty.setraw(mfd)
@@ -92,7 +101,18 @@ class CatBridge:
                     os.close(sfd)               # we drive the master; the name persists
                     os.set_blocking(mfd, False) # never block the radio thread on a write
                     self._ptys.append(mfd)
-                    paths.append(name)
+                    link = None
+                    if link_dir:
+                        link = os.path.join(link_dir, f'cat{idx}')
+                        try:
+                            if os.path.islink(link) or os.path.exists(link):
+                                os.unlink(link)
+                            os.symlink(name, link)
+                            self._links.append(link)
+                        except Exception as e:
+                            self.log(f'Symlink {link} failed: {e}'); link = None
+                    # Report the stable path (clients point here); note the real device.
+                    paths.append(f'{link}  (\u2192 {name})' if link else name)
                 except Exception as e:
                     self.log(f'Virtual serial port failed: {e}')
             if self._ptys:
@@ -156,6 +176,12 @@ class CatBridge:
             except Exception:
                 pass
         self._ptys.clear()
+        for link in self._links:
+            try:
+                os.unlink(link)
+            except Exception:
+                pass
+        self._links.clear()
         for ser in self._serials:
             try:
                 ser.close()

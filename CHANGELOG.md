@@ -6,127 +6,64 @@ release candidates tested on the dev branch (1.1rc0). The running version is sho
 in the window title and on the Server tab, and is the single source in `k3panel.py`
 (`__version__`) that the build scripts read.
 
-## [1.2rc8] - Unreleased
+## [1.2] - 2026-12-19
 
-Changed
-- **RIT is now actually usable.** The − / + buttons step **10 Hz** per click (was 1 Hz)
-  and **auto-repeat when held**, so you can swing the receive pitch across an off-
-  frequency station in a second or two instead of hundreds of clicks. You can also
-  **scroll the mouse wheel** over the offset readout to tune it.
-- **Adjusting the offset engages RIT automatically.** An RO offset only shifts RX when
-  RIT (or XIT) is on — previously, bumping the offset with RIT off did nothing audible,
-  which looked like "it wouldn't latch." Now a bump turns RIT on if neither RIT nor XIT
-  is engaged.
-- **Clear feedback.** The offset readout highlights (orange, bold) whenever RIT/XIT is
-  engaged with a nonzero offset, the status line shows the current offset on each
-  change, and toggling RIT/XIT now reads the state back from the radio so the button
-  reflects what the K3 actually did.
-
-## [1.2rc7] - Unreleased
+This release eliminates the transmit "hash"/clicking, adds station-safety and
+convenience features, and makes RIT usable. (Developed across 1.2rc0–rc8.)
 
 Added
-- **Auto-start the CAT bridge on connect.** New "Start bridge automatically on connect"
-  option on the Bridge tab (default on). Once the link is up and settled (~1.5 s), the
-  bridge starts on its own so a logging/digital program can reach the radio without
-  opening the Bridge tab each time.
-- **Stable virtual serial port names.** The bridge now creates a fixed symlink per
-  virtual port under `~/.k3panel/` (`cat0`, `cat1`, …) that points at the OS-assigned
+- **Meter "Off" selection.** The meter-source dropdown gains an *Off* position that
+  stops the heavy TX/RX meter polling (BG/SM/SW); each poll reply is Python work that
+  holds the GIL and can briefly stall the audio callback (heard as a tick on each
+  meter change). Off keeps only the tiny TX/RX query (TQ) so the VFO still lights up
+  when transmitting, for the cleanest audio. The choice is persisted.
+- **"Power off on disconnect" option (default on).** k3panel sends PS0 to power the
+  K3 down on every disconnect and on quit, waiting ~0.6 s so the command reaches the
+  radio before the link closes. This grounds the antenna through the K3's power relay
+  when you're not operating — protection against static/nearby lightning. The radio
+  powers back on at reconnect. (Resync never powers the radio down.)
+- **Auto-start the CAT bridge on connect (default on).** Once the link is up and
+  settled (~1.5 s) the bridge starts on its own, so a logging/digital program can
+  reach the radio without opening the Bridge tab each time.
+- **Stable virtual serial-port names.** The bridge creates a fixed symlink per virtual
+  port under `~/.k3panel/` (`cat0`, `cat1`, …) pointing at the OS-assigned
   `/dev/ttysNNN`, so the path you point a program at never changes between runs. The
-  Endpoints list shows the stable path with the real device after it. (The symlinks
-  are removed when the bridge stops.)
+  symlinks are removed when the bridge stops.
 
 Changed
-- **"Mute monitor" renamed to "Radio sidetone"** in CW settings, with its sense made
-  intuitive: checked = the K3's own sidetone plays; unchecked = it's muted (ML 0).
-  Default off, since the radio's monitor lags on a remote link and you normally want
-  only the local/computer tone. This removes the backwards "unchecked mutes" behavior.
-
-## [1.2rc6] - Unreleased
-
-Added
-- **"Power off on disconnect" option.** When enabled (default), k3panel sends PS0 to
-  power the K3 down on every disconnect and on quit, waiting ~0.6 s so the command
-  reaches the radio before the link closes. This grounds the antenna through the
-  K3's power relay when you're not operating — important protection against static/
-  nearby lightning. The radio powers back on at reconnect. Disable it to leave the
-  radio running on disconnect. (Resync is unaffected — it never powers the radio down.)
-
-## [1.2rc5] - Unreleased
-
-Changed
-- **Meter "Off" keeps the transmit indication.** In Off, k3panel still polls the
-  tiny TX/RX query (TQ) so the VFO still lights up when transmitting -- it just
-  skips the heavy BG/SM/SW meter queries and leaves the meters idle. The VFO now
-  repaints only on an actual transmit/receive change rather than on every poll.
-
-## [1.2rc4] - Unreleased
-
-Added
-- **Meter "Off" selection.** The meter source dropdown gains an *Off* position that
-  stops the heavy TX/RX meter polling (BG/SM/SW) and updates. Each poll reply is
-  Python work that holds the GIL and can briefly stall the audio callback (heard as
-  a tick on each meter change, regardless of tab) — Off removes that path for the
-  cleanest audio. Set your power/ALC, then switch to Off to operate. The choice is
-  persisted and honored at startup.
-
-## [1.2rc3] - Unreleased
+- **Receive audio runs on its own thread.** The RRC link previously handled SIP, RTP
+  (audio) and CAT replies on one select loop, so processing a meter reply briefly
+  stalled the audio feed — heard as ticks/pops on S-meter changes and as hash during
+  transmit. RTP now has a dedicated receive thread that never takes the control lock,
+  so CAT polling can no longer disturb the audio.
+- **Meters no longer animate.** The PWR and ALC bars peak-hold (instant rise, slow
+  decay) and render once per meter poll (~4 Hz) instead of easing on a 20 fps timer,
+  so they paint far less often and show a steady reading while keying. The output
+  stream also opens with a deeper (~180 ms) buffer by default so a repaint stall can't
+  drain it; only explicit "Low" latency keeps the small (tick-prone) buffer.
+- **RIT is now actually usable.** The − / + buttons step **10 Hz** per click (was 1 Hz)
+  and **auto-repeat when held**; you can also **scroll the mouse wheel** over the
+  offset readout. Adjusting the offset **engages RIT automatically** (an RO offset only
+  shifts RX when RIT/XIT is on — with it off, bumping did nothing audible, which looked
+  like "it wouldn't latch"). The readout highlights when RIT/XIT is engaged with a
+  nonzero offset, the status line shows the offset on each change, and toggling RIT/XIT
+  reads the state back from the radio.
+- **"Mute monitor" renamed to "Radio sidetone"** in CW settings, with an intuitive
+  sense: checked = the K3's own sidetone plays; unchecked = muted (ML 0). Default off,
+  since the radio's monitor lags on a remote link. Removes the backwards behavior.
 
 Fixed
-- **Per-meter-change "tick" eliminated with a deeper output buffer.** A capture
-  showed each tick is a brief output underrun (the audio momentarily cuts to
-  silence and snaps back) coinciding with a meter widget repaint — the repaint
-  stalls the Python audio callback and PortAudio runs dry. The RX audio stream
-  itself is clean. The output now opens with a fixed ~180 ms buffer by default so a
-  repaint stall can't drain it; only an explicit "Low" latency keeps the small
-  (tick-prone) buffer. Adds a little monitor delay, covered by the local sidetone.
-
-## [1.2rc2] - Unreleased
-
-Fixed
-- **Transmit hash: stop animating the meters.** Peak-hold alone wasn't enough —
-  the smooth bar still repainted through every step of each rise and (especially)
-  decay on a 20 fps timer, and that repaint load on the GUI thread (only when the
-  meters are visible, i.e. the main tab) kept starving the audio callback. The PWR
-  and ALC bars now render once per meter poll (~4 Hz) directly from the peak-held
-  value instead of easing on a timer, so they paint ~5x less often. The 20 fps
-  meter-animation timer is removed.
-
-## [1.2rc1] - Unreleased
-
-Fixed
-- **ALC meter now peak-holds too.** The same ~4 Hz poll aliases the ALC bargraph
-  against the keyed CW envelope, so ALC gets the identical peak-hold-with-slow-decay
-  treatment as PWR — a steady reading during sending and no per-tick repaint storm.
-
-## [1.2rc0] - Unreleased
-
-Changed
-- **Receive audio runs on its own thread.** The RRC link previously handled SIP,
-  RTP (audio), and CAT replies on one select loop, so processing a meter reply
-  (`SM`/`BG`) briefly stalled the audio feed — heard as ticks/pops when the S-meter
-  changed, and as hash during transmit. RTP now has a dedicated receive thread that
-  does nothing but feed the monitor audio and never takes the control lock, so CAT
-  polling can no longer disturb the audio. (Meter poll rate is unchanged, so meters
-  stay responsive.)
-
-Fixed
-- **Transmit "hash" / click-pops traced to audio-playback underruns, not RF.** A
-  packet capture proved the received audio arrives clean (zero discontinuities on
-  the wire) while what k3panel *played* had regular glitches — all during keying,
-  and only with the meters on-screen. The meters repainting on the GUI thread were
-  starving the Python audio output callback (GIL contention) into underruns. Three
-  changes remove it: (1) the PWR meter now **peak-holds** instead of tracking the
-  K3's coarse bargraph, which the ~4 Hz poll aliases into a 0↔full flutter during
-  CW — so the bar shows a steady power level and stops animating every tick (this
-  also answers "why does PWR crash to the floor between elements"); (2) the meter
-  animation timer is eased from 33 ms to 50 ms; (3) the audio output now defaults to
-  high latency for more buffer margin against any brief GUI stall. (RX audio already
-  moved to its own thread, above.)
+- **Transmit "hash" / click-pops traced to audio-playback underruns, not RF.** A packet
+  capture proved the received audio arrives clean (zero discontinuities on the wire)
+  while what k3panel *played* had regular glitches — all during keying, and only with
+  the meters on-screen. The meters repainting on the GUI thread were starving the
+  Python audio output callback (GIL contention) into underruns. The RX-audio thread,
+  peak-held non-animating meters, deeper output buffer, and meter "Off" together
+  remove it.
 - **Held straight key no longer cuts off at ~2 s.** The box releases a continuous
-  key-down after about 2 s if it receives no further edges; k3panel now re-asserts
-  the down-edge about every 0.8 s while a key is held, so you can hold for tuning
-  and testing (up to a 30 s safety cap). Normal keying sends edges far more often
-  than this, so it is unaffected.
+  key-down after about 2 s with no further edges; k3panel now re-asserts the down-edge
+  about every 0.8 s while a key is held (up to a 30 s safety cap), so you can hold for
+  tuning and testing. Normal keying is unaffected.
 
 ## [1.1] - 2026-12-19
 
