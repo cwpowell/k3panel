@@ -6,6 +6,80 @@ release candidates tested on the dev branch (1.1rc0). The running version is sho
 in the window title and on the Server tab, and is the single source in `k3panel.py`
 (`__version__`) that the build scripts read.
 
+## [1.2rc8] - Unreleased
+
+Changed
+- **RIT is now actually usable.** The − / + buttons step **10 Hz** per click (was 1 Hz)
+  and **auto-repeat when held**, so you can swing the receive pitch across an off-
+  frequency station in a second or two instead of hundreds of clicks. You can also
+  **scroll the mouse wheel** over the offset readout to tune it.
+- **Adjusting the offset engages RIT automatically.** An RO offset only shifts RX when
+  RIT (or XIT) is on — previously, bumping the offset with RIT off did nothing audible,
+  which looked like "it wouldn't latch." Now a bump turns RIT on if neither RIT nor XIT
+  is engaged.
+- **Clear feedback.** The offset readout highlights (orange, bold) whenever RIT/XIT is
+  engaged with a nonzero offset, the status line shows the current offset on each
+  change, and toggling RIT/XIT now reads the state back from the radio so the button
+  reflects what the K3 actually did.
+
+## [1.2rc7] - Unreleased
+
+Added
+- **Auto-start the CAT bridge on connect.** New "Start bridge automatically on connect"
+  option on the Bridge tab (default on). Once the link is up and settled (~1.5 s), the
+  bridge starts on its own so a logging/digital program can reach the radio without
+  opening the Bridge tab each time.
+- **Stable virtual serial port names.** The bridge now creates a fixed symlink per
+  virtual port under `~/.k3panel/` (`cat0`, `cat1`, …) that points at the OS-assigned
+  `/dev/ttysNNN`, so the path you point a program at never changes between runs. The
+  Endpoints list shows the stable path with the real device after it. (The symlinks
+  are removed when the bridge stops.)
+
+Changed
+- **"Mute monitor" renamed to "Radio sidetone"** in CW settings, with its sense made
+  intuitive: checked = the K3's own sidetone plays; unchecked = it's muted (ML 0).
+  Default off, since the radio's monitor lags on a remote link and you normally want
+  only the local/computer tone. This removes the backwards "unchecked mutes" behavior.
+
+## [1.2rc6] - Unreleased
+
+Added
+- **"Power off on disconnect" option.** When enabled (default), k3panel sends PS0 to
+  power the K3 down on every disconnect and on quit, waiting ~0.6 s so the command
+  reaches the radio before the link closes. This grounds the antenna through the
+  K3's power relay when you're not operating — important protection against static/
+  nearby lightning. The radio powers back on at reconnect. Disable it to leave the
+  radio running on disconnect. (Resync is unaffected — it never powers the radio down.)
+
+## [1.2rc5] - Unreleased
+
+Changed
+- **Meter "Off" keeps the transmit indication.** In Off, k3panel still polls the
+  tiny TX/RX query (TQ) so the VFO still lights up when transmitting -- it just
+  skips the heavy BG/SM/SW meter queries and leaves the meters idle. The VFO now
+  repaints only on an actual transmit/receive change rather than on every poll.
+
+## [1.2rc4] - Unreleased
+
+Added
+- **Meter "Off" selection.** The meter source dropdown gains an *Off* position that
+  stops the heavy TX/RX meter polling (BG/SM/SW) and updates. Each poll reply is
+  Python work that holds the GIL and can briefly stall the audio callback (heard as
+  a tick on each meter change, regardless of tab) — Off removes that path for the
+  cleanest audio. Set your power/ALC, then switch to Off to operate. The choice is
+  persisted and honored at startup.
+
+## [1.2rc3] - Unreleased
+
+Fixed
+- **Per-meter-change "tick" eliminated with a deeper output buffer.** A capture
+  showed each tick is a brief output underrun (the audio momentarily cuts to
+  silence and snaps back) coinciding with a meter widget repaint — the repaint
+  stalls the Python audio callback and PortAudio runs dry. The RX audio stream
+  itself is clean. The output now opens with a fixed ~180 ms buffer by default so a
+  repaint stall can't drain it; only an explicit "Low" latency keeps the small
+  (tick-prone) buffer. Adds a little monitor delay, covered by the local sidetone.
+
 ## [1.2rc2] - Unreleased
 
 Fixed

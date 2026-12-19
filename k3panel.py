@@ -48,7 +48,7 @@ try:
 except Exception:
     AudioIO = None
 
-from PyQt6.QtCore import Qt, QObject, QTimer, QSettings, pyqtSignal  # noqa: E402
+from PyQt6.QtCore import Qt, QObject, QTimer, QSettings, QEvent, pyqtSignal  # noqa: E402
 from PyQt6.QtGui import QFont, QIcon, QShortcut, QKeySequence      # noqa: E402
 from PyQt6.QtWidgets import (                                      # noqa: E402
     QApplication, QWidget, QLabel, QLineEdit, QPushButton, QSlider, QProgressBar,
@@ -57,7 +57,7 @@ from PyQt6.QtWidgets import (                                      # noqa: E402
 
 # Single source of truth for the app version. The window title shows it, the
 # Server tab shows it, and the build scripts read it from here (see build/).
-__version__ = '1.2rc2'
+__version__ = '1.2rc8'
 
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
@@ -725,6 +725,7 @@ class K3Panel(QWidget):
         self._pwr_bars = 0                          # last forward-power bargraph reading
         self._tx_start = 0.0                        # monotonic time TX began (SWR settle)
         self._rit_off = 0                          # RIT/XIT offset in Hz
+        self._rit_step = 10                        # Hz per +/- click or wheel notch
         self._connect_btns = []
         self._vox_keyed = False                    # True while VOX is holding the radio keyed
         self._vox_deadline = 0.0                   # hang timer
@@ -745,7 +746,7 @@ class K3Panel(QWidget):
 
         self.meter_timer = QTimer(self)
         self.meter_timer.timeout.connect(self._poll_meter)
-        self.meter_timer.start(250)
+        self.meter_timer.start(250)   # always runs; in "Off" it polls only TQ (TX/RX)
 
         self.vox_timer = QTimer(self)              # fast: mic level + VOX decision
         self.vox_timer.timeout.connect(self._vox_tick)
@@ -1042,9 +1043,17 @@ class K3Panel(QWidget):
         self.xit_btn.clicked.connect(lambda on: self._rit_xit('XT', on))
         self.rit_off = QLabel('0 Hz'); self.rit_off.setFixedWidth(74)
         self.rit_off.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.rit_off.setToolTip('RIT/XIT offset. Scroll the wheel here, or use − / +, '
+                                'to shift the receive pitch (10 Hz per step). Adjusting '
+                                'it engages RIT automatically.')
+        self.rit_off.installEventFilter(self)      # mouse-wheel tunes the offset
         dn = QPushButton('−'); dn.setFixedWidth(28); dn.clicked.connect(lambda: self._rit_bump(-1))
         up = QPushButton('+'); up.setFixedWidth(28); up.clicked.connect(lambda: self._rit_bump(1))
+        for b in (dn, up):                          # hold to ramp the offset quickly
+            b.setAutoRepeat(True); b.setAutoRepeatDelay(300); b.setAutoRepeatInterval(60)
+            b.setToolTip('Shift RX pitch by 10 Hz (hold to ramp). Engages RIT automatically.')
         clr = QPushButton('Clr'); clr.setFixedWidth(40); clr.clicked.connect(self._rit_clear)
+        clr.setToolTip('Zero the RIT/XIT offset (RC).')
         self.split_btn = QPushButton('Split'); self.split_btn.setCheckable(True); self.split_btn.setFixedWidth(50)
         self.split_btn.clicked.connect(self._on_split)
         self.spot_btn = QPushButton('Spot'); self.spot_btn.setCheckable(True); self.spot_btn.setFixedWidth(50)
@@ -1103,9 +1112,12 @@ class K3Panel(QWidget):
         self.meter_src.addItem('Auto', 'auto')
         self.meter_src.addItem('PWR', 'PWR')
         self.meter_src.addItem('ALC', 'ALC')
+        self.meter_src.addItem('Off', 'off')
         self.meter_src.setToolTip('TX meter to read while transmitting. With WSJT-X (or any CAT '
                                   'client) connected, lock to ALC or Power so k3panel stops '
-                                  'switching the radio\'s shared meter.')
+                                  'switching the radio\'s shared meter. "Off" stops ALL meter '
+                                  'polling (TQ/BG/SM/SW) and updates -- set your levels, then '
+                                  'switch to Off for the cleanest possible audio.')
         self.meter_src.activated.connect(lambda _=0: self._on_meter_src())
         frow = QHBoxLayout()
         frow.addWidget(self.pre_btn); frow.addWidget(self.att_btn)
@@ -1115,9 +1127,23 @@ class K3Panel(QWidget):
         return g
 
     def _on_meter_src(self):
-        self.settings.setValue('meter_src', self.meter_src.currentData()); self.settings.sync()
+        src = self.meter_src.currentData()
+        self.settings.setValue('meter_src', src); self.settings.sync()
         self._m_state = ''                            # force the poll loop to re-assert TM
         self._m_settle = 0
+        if src == 'off':
+            # Stop the heavy meter queries/updates (BG/SM/SW) -- those replies are
+            # the Python work that ticked the audio. The poll timer keeps running so
+            # the tiny TQ (TX/RX) query continues and the VFO still lights on transmit
+            # (see _poll_meter); the meters themselves go idle.
+            self._clear_meters_idle()
+
+    def _clear_meters_idle(self):
+        self._was_tx = False; self._pwr_bars = 0
+        self._pwr_hold = 0.0; self._alc_hold = 0.0
+        self.pwr_meter.reset(); self.alc_meter.reset()
+        self.s_meter.setValue(0); self.s_meter.setFormat('S —')
+        self.swr_meter.setValue(0); self.swr_meter.setFormat('SWR —')
 
     def _tx_group(self):
         g = QGroupBox('Transmit')
@@ -1474,12 +1500,17 @@ class K3Panel(QWidget):
                                     '(Needs pyserial.)')
         self.bridge_btn = QPushButton('Start bridge'); self.bridge_btn.setCheckable(True)
         self.bridge_btn.toggled.connect(self._toggle_bridge)
+        self.bridge_auto = QCheckBox('Start bridge automatically on connect')
+        self.bridge_auto.setToolTip('When connected, start the CAT bridge on its own so a '
+                                    'logging / digital program can reach the radio without you '
+                                    'opening this tab each time.')
         g.addWidget(QLabel('Virtual serial ports'), 0, 0); g.addWidget(self.npty_spin, 0, 1)
         g.addWidget(QLabel('(macOS/Linux only)'), 0, 2)
         g.addWidget(self.tcp_btn, 1, 0); g.addWidget(self.tcp_port, 1, 1)
         g.addWidget(QLabel('TCP reachable from'), 2, 0); g.addWidget(self.tcp_bind, 2, 1, 1, 2)
         g.addWidget(QLabel('Serial / COM ports'), 3, 0); g.addWidget(self.serial_edit, 3, 1, 1, 2)
-        g.addWidget(self.bridge_btn, 4, 0, 1, 3)
+        g.addWidget(self.bridge_auto, 4, 0, 1, 3)
+        g.addWidget(self.bridge_btn, 5, 0, 1, 3)
         lay.addWidget(cfg)
 
         pg = QGroupBox('Endpoints (point your program here)')
@@ -1539,6 +1570,13 @@ class K3Panel(QWidget):
         # Tailscale addresses (100.64/10) first — most useful for remote stations
         ips.sort(key=lambda a: (not a.startswith('100.'), a))
         return ips
+
+    def _autostart_bridge(self):
+        # Fired ~1.5 s after connect. Start the bridge via its button (keeping the UI
+        # in sync) only if we're still connected and it isn't already running.
+        if self.radio.connected and self.bridge is None and self.bridge_auto.isChecked() \
+                and not self.bridge_btn.isChecked():
+            self.bridge_btn.setChecked(True)      # triggers _toggle_bridge(True)
 
     def _toggle_bridge(self, on):
         if on:
@@ -1646,7 +1684,18 @@ class K3Panel(QWidget):
         self._connect_btns.append(self.connect_btn2)
         self.off_btn = QPushButton('Radio Off (PS0)'); self.off_btn.clicked.connect(self._radio_off)
         self.off_btn.setToolTip('Power the K3 off. It powers back on when you reconnect.')
-        row.addWidget(self.connect_btn2); row.addWidget(self.off_btn); row.addStretch(1)
+        self.poweroff_disc = QCheckBox('Power off on disconnect')
+        self.poweroff_disc.setToolTip(
+            'Send PS0 to power the K3 down on every disconnect (and on quit), so the '
+            'antenna grounds through the radio\'s power relay. Strongly recommended when '
+            'lightning/QRN is possible. The radio powers back on when you reconnect.')
+        self.poweroff_disc.setChecked(
+            self.settings.value('poweroff_on_disconnect', 'true') in (True, 'true'))
+        self.poweroff_disc.toggled.connect(
+            lambda on: (self.settings.setValue('poweroff_on_disconnect', 'true' if on else 'false'),
+                        self.settings.sync()))
+        row.addWidget(self.connect_btn2); row.addWidget(self.off_btn)
+        row.addWidget(self.poweroff_disc); row.addStretch(1)
         lay.addLayout(row)
         lay.addStretch(1)
         ver = QLabel(f'k3panel v{__version__}')
@@ -1785,6 +1834,7 @@ class K3Panel(QWidget):
         if i >= 0:
             self.tcp_bind.setCurrentIndex(i)
         self.serial_edit.setText(s.value('bridge_serials', '') or '')
+        self.bridge_auto.setChecked(s.value('bridge_auto', 'true') in (True, 'true'))
         self.vox_thresh.setValue(int(s.value('vox_thresh', 20)))
         self.vox_hang.setValue(int(s.value('vox_hang', 600)))
         self.swmic.setValue(int(s.value('sw_mic', 100)))
@@ -1845,6 +1895,7 @@ class K3Panel(QWidget):
         s.setValue('bridge_port', self.tcp_port.value())
         s.setValue('bridge_bind', self.tcp_bind.currentData())
         s.setValue('bridge_serials', self.serial_edit.text())
+        s.setValue('bridge_auto', self.bridge_auto.isChecked())
         s.setValue('vox_thresh', self.vox_thresh.value())
         s.setValue('vox_hang', self.vox_hang.value())
         s.setValue('sw_mic', self.swmic.value())
@@ -2260,12 +2311,24 @@ class K3Panel(QWidget):
     def _radio_off(self):
         if not self.radio.connected:
             self.status.setText('Not connected.'); return
-        self.radio.send('PS0;')
-        QTimer.singleShot(400, self._disconnect)
+        self.radio.send('PS0;')                       # power down (antenna grounds via relay)
+        self.status.setText('Powering radio off…')
+        QTimer.singleShot(600, self._teardown_connection)
 
     def _disconnect(self):
         if self.radio.connected:
             self.toggle_connect()
+
+    def _teardown_connection(self):
+        """Close audio + the RRC link and reflect it in the UI. Separate from the
+        PS0 power-down so a disconnect can send PS0 first, wait for it to go out, then
+        tear down."""
+        if self.audio:
+            self.audio.close(); self.audio = None
+        self.radio.close()
+        self._set_connect_text('Connect'); self._set_led('grey')
+        self._show_audio_devices()
+        self.status.setText('Disconnected.')
 
     def _update_vfo_highlight(self):
         tx_vfo = 'B' if self.radio.param('FT') == '1' else 'A'
@@ -2313,22 +2376,48 @@ class K3Panel(QWidget):
         self._apply_a_mode(cb, bw=bb)
 
     def _rit_xit(self, base, on):
-        self.radio.send(f'{base}{1 if on else 0};'); self.radio.send('RO;')
+        self.radio.send(f'{base}{1 if on else 0};')
+        self.radio.send(f'{base};')                # confirm the on/off state back
+        self.radio.send('RO;')
+        self._update_rit_style()
 
     def _fmt_off(self, hz):
         sign = '+' if hz > 0 else '-' if hz < 0 else ''
         return f'{sign}{abs(hz)} Hz'
 
-    def _rit_bump(self, delta):                    # 1 Hz steps via absolute RO
-        self._rit_off = max(-9999, min(9999, self._rit_off + delta))
+    def _rit_bump(self, delta):                    # absolute RO in _rit_step Hz steps
+        # An RO offset only shifts RX when RIT (or XIT) is engaged -- otherwise the
+        # pitch never changes, which looks like "it did nothing". So engage RIT if
+        # neither is on. setChecked() does not emit clicked(), so we send RT1 here.
+        if not (self.rit_btn.isChecked() or self.xit_btn.isChecked()):
+            self.rit_btn.setChecked(True)
+            self.radio.send('RT1;')
+        self._rit_off = max(-9999, min(9999, self._rit_off + delta * self._rit_step))
         s = '-' if self._rit_off < 0 else '+'
         self.radio.send(f'RO{s}{abs(self._rit_off):04d};')
+        self.radio.send('RO;')                     # read back so the label is confirmed
         self.rit_off.setText(self._fmt_off(self._rit_off))
+        self._update_rit_style()
+        self.status.setText(f'RIT {self._fmt_off(self._rit_off)}')
 
     def _rit_clear(self):
         self._rit_off = 0
         self.radio.send('RC;')
         self.rit_off.setText('0 Hz')
+        self._update_rit_style()
+        self.status.setText('RIT cleared.')
+
+    def _update_rit_style(self):
+        # Highlight the offset when it is actually in effect (engaged + nonzero), so
+        # there is a clear visual that RIT is doing something.
+        active = (self.rit_btn.isChecked() or self.xit_btn.isChecked()) and self._rit_off != 0
+        self.rit_off.setStyleSheet('color:#e67e22; font-weight:bold;' if active else '')
+
+    def eventFilter(self, obj, ev):
+        if obj is self.rit_off and ev.type() == QEvent.Type.Wheel:
+            self._rit_bump(1 if ev.angleDelta().y() > 0 else -1)
+            return True
+        return super().eventFilter(obj, ev)
 
     def _apply_bw(self):
         hz = self.bw_box.currentData()
@@ -2385,11 +2474,15 @@ class K3Panel(QWidget):
             return
         indev = self.in_combo.currentData()
         outdev = self.out_combo.currentData()
-        # Default the output to HIGH latency (more PortAudio buffering) so a brief
-        # GUI-thread stall -- e.g. a burst of meter repaints -- can't starve the
-        # Python output callback into an underrun (heard as a click/pop). The
-        # explicit Low/High choices in the dropdown still win if the operator sets one.
-        lat = self.lat_combo.currentData() or 'high'
+        # Give the output a generous FIXED buffer (~180 ms) by default, so a GUI-
+        # thread stall -- e.g. a meter widget repainting when its value changes --
+        # can't starve the Python audio callback into an underrun. Those underruns
+        # are the per-change 'tick' heard during meter movement: the arrived stream
+        # is clean, but the callback was momentarily late and PortAudio ran dry.
+        # 'high' maps here too; only an explicit 'Low' keeps a small (ticky) buffer.
+        lat = self.lat_combo.currentData()
+        if lat in (None, 'high'):
+            lat = 0.18
         frames = max(1, self.jitter_spin.value() // 20)
         kw = dict(mic=True, buffer_frames=frames, in_device=indev, out_device=outdev,
                   log=lambda m: self.status.setText(str(m)))
@@ -2535,12 +2628,16 @@ class K3Panel(QWidget):
     # ---------- actions ----------
     def toggle_connect(self):
         if self.radio.connected:
-            if self.audio:
-                self.audio.close(); self.audio = None
-            self.radio.close()
-            self._set_connect_text('Connect'); self._set_led('grey')
-            self._show_audio_devices()
-            self.status.setText('Disconnected.'); return
+            # Power the radio down first (if enabled) so the antenna grounds through
+            # the K3's power relay, THEN tear down -- waiting ~0.6 s so the PS0 packet
+            # actually goes out over the link before the sockets close.
+            if self.poweroff_disc.isChecked():
+                self.radio.send('PS0;')
+                self.status.setText('Powering radio off, then disconnecting…')
+                QTimer.singleShot(600, self._teardown_connection)
+            else:
+                self._teardown_connection()
+            return
         host = self.ip_edit.text().strip()
         pw = self.pw_edit.text()
         ports = self._parse_ports(self.port_edit.text())
@@ -2589,11 +2686,15 @@ class K3Panel(QWidget):
             self.radio.send(f'KS{self._cw_wpm:03d};')      # restore last keyer speed
             self.radio.set_cw_wpm(self._cw_wpm)            # seed the channel-05 keying speed
             self.radio.set_cw_key_delay(self._cw_key_delay)  # seed the keying jitter buffer
-            # re-apply the sidetone mute if a keyer is active and it is wanted
+            # re-apply the sidetone mute if a keyer is active and the radio sidetone
+            # is NOT wanted (checkbox unchecked = mute the K3's laggy monitor)
             if (self.keyer is not None and self.cw_macros is not None
-                    and self.cw_macros.mute_remote.isChecked()):
+                    and not self.cw_macros.mute_remote.isChecked()):
                 self._saved_ml = None
                 self.cw_macros._mute_remote()
+            # Auto-start the CAT bridge once the link is settled (if wanted and not up).
+            if self.bridge_auto.isChecked() and self.bridge is None:
+                QTimer.singleShot(1500, self._autostart_bridge)
         elif state in ('closed', 'error'):
             self._set_connect_text('Connect'); self._set_led('grey')
             self.status.setText(f'{state}: {info}' if info else state.title())
@@ -2635,17 +2736,22 @@ class K3Panel(QWidget):
             self._set_bw_combo(self.bw_box_b, int(val) * 10)
         elif base == 'RT':
             self.rit_btn.setChecked(val == '1')
+            self._update_rit_style()
         elif base == 'XT':
             self.xit_btn.setChecked(val == '1')
+            self._update_rit_style()
         elif base == 'RO' and len(val) >= 5 and val[1:].isdigit():
             self._rit_off = -int(val[1:]) if val[0] == '-' else int(val[1:])
             self.rit_off.setText(self._fmt_off(self._rit_off))
+            self._update_rit_style()
         elif base == 'FT':
             self.split_btn.setChecked(val == '1')
             self._update_vfo_highlight()
         elif base == 'TQ':
-            self._tq_tx = (val == '1')
-            self._update_vfo_highlight()
+            tx = (val == '1')
+            if tx != self._tq_tx:                 # only repaint on a real T/R edge
+                self._tq_tx = tx
+                self._update_vfo_highlight()
         elif base == 'AG' and val.isdigit():
             self.af.setValue(int(val))
         elif base == 'RG' and val.isdigit():
@@ -2770,6 +2876,13 @@ class K3Panel(QWidget):
         # The CAT arbiter routes our poll replies back to us only, so a bridge
         # client never sees them — meters keep working while the bridge runs.
         self.radio.send('TQ;')                       # track real TX/RX (covers CW, VOX)
+        if self.meter_src.currentData() == 'off':
+            # Meters off: poll ONLY TX/RX state (one tiny query) so the VFO still
+            # lights up on transmit, but send none of the heavy BG/SM/SW meter
+            # queries and update no meter widgets. TQ changes only at a T/R edge, so
+            # the VFO repaints (and any GIL blip) happen just at key-up/down, not
+            # continuously -- that's why Off is clean while full metering ticked.
+            return
         tx = self.radio.ptt or getattr(self.radio.link, 'tx_tune', False) or self._tq_tx
         if not tx:
             # Require a few consecutive RX reads before declaring RX and clearing
@@ -2846,6 +2959,14 @@ class K3Panel(QWidget):
         self.stop_software_keyer()                  # stop iambic keyer + local sidetone
         if self.cw_macros is not None:
             self.cw_macros.close()                 # saves its geometry (see CWMacros)
+        # Power the radio down on quit too (if enabled), so the antenna grounds. We
+        # briefly block here so the PS0 goes out before the link closes.
+        if getattr(self, 'poweroff_disc', None) is not None \
+                and self.poweroff_disc.isChecked() and self.radio.connected:
+            try:
+                self.radio.send('PS0;'); time.sleep(0.6)
+            except Exception:
+                pass
         self.radio.close()
         ev.accept()
 
@@ -3119,12 +3240,13 @@ class CWMacros(QWidget):
         self.keydev_st.setValue(int(self.s.value('keydev_sidetone', 50) or 50))
         self.keydev_st.sliderReleased.connect(self._on_keyer_sidetone)
         kgl.addWidget(self.keydev_st, r, 1)
-        self.mute_remote = QCheckBox('Mute monitor')
-        self.mute_remote.setToolTip("Mutes the K3's internal sidetone (its own CW monitor, "
-                                    "sent back over the link) by setting ML to 0, so you hear "
-                                    "only the local tone. No effect if that monitor isn't "
-                                    "carried back to you.")
-        self.mute_remote.setChecked(self.s.value('keydev_mute_remote', 'true') == 'true')
+        self.mute_remote = QCheckBox('Radio sidetone')
+        self.mute_remote.setToolTip("Let the K3's own CW sidetone (its internal monitor, sent back "
+                                    "over the link) play. Off by default: on a remote link it lags, "
+                                    "so you normally hear only the local/computer tone. Checked "
+                                    "restores the K3 monitor level (ML); unchecked sets ML to 0.")
+        # Checked = radio sidetone audible. Default off (local/computer tone only).
+        self.mute_remote.setChecked(self.s.value('keydev_radio_sidetone', 'false') == 'true')
         self.mute_remote.toggled.connect(self._on_mute_remote_toggled)
         kgl.addWidget(self.mute_remote, r, 2)
 
@@ -3304,9 +3426,9 @@ class CWMacros(QWidget):
             else:
                 self._keyer_status(f'HaliKey: paddle sends iambic CW ({self.keydev_mode.currentText()}); '
                                    'note 30 = straight key, note 31 = PTT. Local sidetone follows the '
-                                   'Sidetone slider — "Mute monitor" silences the K3\'s laggy one. '
+                                   'Sidetone slider; uncheck "Radio sidetone" to silence the K3\'s laggy one. '
                                    'K3 in CW with QSK to transmit.')
-        if self.mute_remote.isChecked():
+        if not self.mute_remote.isChecked():
             self._mute_remote()
 
     def _k3_pitch_hz(self):
@@ -3375,11 +3497,12 @@ class CWMacros(QWidget):
             self._apply_keyer()
 
     def _on_mute_remote_toggled(self, on):
-        self.s.setValue('keydev_mute_remote', 'true' if on else 'false'); self.s.sync()
-        if self.panel.keyer is not None and on:
-            self._mute_remote()
-        elif not on:
+        # 'on' = radio sidetone audible. Checked -> restore ML; unchecked -> ML000.
+        self.s.setValue('keydev_radio_sidetone', 'true' if on else 'false'); self.s.sync()
+        if on:
             self._unmute_remote()
+        elif self.panel.keyer is not None:
+            self._mute_remote()
 
     def _mute_remote(self):
         # Save the K3 monitor level and set it to 0, so only the adapter's local
