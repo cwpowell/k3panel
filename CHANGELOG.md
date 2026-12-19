@@ -6,6 +6,17 @@ release candidates tested on the dev branch (1.1rc0). The running version is sho
 in the window title and on the Server tab, and is the single source in `k3panel.py`
 (`__version__`) that the build scripts read.
 
+## [1.2rc2] - Unreleased
+
+Fixed
+- **Transmit hash: stop animating the meters.** Peak-hold alone wasn't enough —
+  the smooth bar still repainted through every step of each rise and (especially)
+  decay on a 20 fps timer, and that repaint load on the GUI thread (only when the
+  meters are visible, i.e. the main tab) kept starving the audio callback. The PWR
+  and ALC bars now render once per meter poll (~4 Hz) directly from the peak-held
+  value instead of easing on a timer, so they paint ~5x less often. The 20 fps
+  meter-animation timer is removed.
+
 ## [1.2rc1] - Unreleased
 
 Fixed

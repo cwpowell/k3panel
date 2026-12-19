@@ -57,7 +57,7 @@ from PyQt6.QtWidgets import (                                      # noqa: E402
 
 # Single source of truth for the app version. The window title shows it, the
 # Server tab shows it, and the build scripts read it from here (see build/).
-__version__ = '1.2rc1'
+__version__ = '1.2rc2'
 
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
@@ -632,24 +632,32 @@ class SmoothBar(QProgressBar):
             self.setRange(0, m)
 
     def set_target(self, disp_value):
+        # Render immediately on each new reading (the ~4 Hz meter poll) rather than
+        # animating toward it on a 20 fps timer. The per-tick easing repainted the
+        # bar through many sub-steps on the GUI thread, which starved the Python
+        # audio callback (heard as hash during transmit, only on the main tab where
+        # the bars are visible). The peak-hold in the BG handler already smooths the
+        # value, so poll-rate updates look fine and paint ~5x less often.
         self._tgt = max(0.0, float(disp_value)) * self.scale
         self._active = True
+        self._render()
 
     def reset(self):
-        self._tgt = 0.0          # ease down to zero, then show the idle text
+        self._tgt = 0.0
         self._active = False
+        self._render()
 
-    def ease(self):
-        a = self.rise if self._tgt >= self._disp else self.fall
-        self._disp += (self._tgt - self._disp) * a
-        if abs(self._tgt - self._disp) < 0.5:
-            self._disp = self._tgt
+    def _render(self):
+        self._disp = self._tgt
         i = int(round(self._disp))
         fmt = self.textfn(self._disp / self.scale) if (self._active or self._disp >= 0.5) else self.idle
-        if i != self._last_i or fmt != self._last_fmt:
+        if i != self._last_i or fmt != self._last_fmt:   # repaint only on a real change
             self._last_i, self._last_fmt = i, fmt
             self.setValue(i)
             self.setFormat(fmt)
+
+    def ease(self):          # retained as a harmless alias (no per-tick animation now)
+        self._render()
 
 
 # ---- main window ------------------------------------------------------------
@@ -743,17 +751,13 @@ class K3Panel(QWidget):
         self.vox_timer.timeout.connect(self._vox_tick)
         self.vox_timer.start(50)
 
-        self.meter_ease = QTimer(self)             # fast: ease PWR/ALC bars smoothly
-        self.meter_ease.timeout.connect(self._ease_meters)
-        self.meter_ease.start(50)   # ~20 fps: smooth enough, lighter on the GUI thread
+        # (No meter-animation timer: PWR/ALC now render on each poll in set_target,
+        # so the bars paint ~4x/s instead of 20x/s -- that repaint load on the GUI
+        # thread was starving the audio callback and causing the transmit hash.)
 
         # HaliKey PTT (note 31) arrives on the MIDI callback thread; marshal it
         # onto the GUI thread before touching the radio/PTT button.
         self.sig_midi_ptt.connect(self._midi_ptt)
-
-    def _ease_meters(self):
-        self.pwr_meter.ease()
-        self.alc_meter.ease()
 
     def _midi_ptt(self, down):
         if not self.radio.connected:

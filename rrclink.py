@@ -253,6 +253,13 @@ class RrcLink:
         self.t0_perf = time.perf_counter()
         self.cw_wpm = 20     # keyer speed used in the channel-05 keying fields
         self.cw_key_delay_ms = 100   # radio-end keying jitter-buffer depth (see cw_key)
+        # Keep-alive for a HELD key (straight key / tuning): the box releases a
+        # continuous key-down after ~2 s if it gets no further edges, so while the
+        # key is held we re-assert the down-edge periodically (see _loop).
+        self._cw_is_down = False
+        self._cw_down_start = 0.0
+        self._cw_last_tx = 0.0
+        self._cw_hold_max = 30.0     # safety: stop refreshing a key held this long
         self.codec = 'L16'   # audio codec to match the RRC box (see CODECS)
         self._rtp_logged = 0 # how many mismatched RTP formats we've warned about
         self._rx_confirmed = False   # logged the first good audio packet yet?
@@ -520,6 +527,11 @@ class RrcLink:
         kd = max(0, min(255, int(self.cw_key_delay_ms)))
         payload = struct.pack('<IBBBH', ms, 1 if down else 0, kd, dit, self.cw_seq) + b'\x00' * 8
         self.cmd_send(CH_CW, payload)
+        mono = time.monotonic()
+        if down and not self._cw_is_down:
+            self._cw_down_start = mono            # start of a (possibly held) key-down
+        self._cw_is_down = bool(down)
+        self._cw_last_tx = mono
 
     def set_cw_key_delay(self, ms):
         """Set the radio-end keying jitter-buffer depth (ms) sent in every keying
@@ -636,6 +648,35 @@ class RrcLink:
         self._invite()
         self.thread = threading.Thread(target=self._loop, name='rrclink', daemon=True)
         self.thread.start()
+        # RX audio runs on its OWN thread so CAT/SIP processing (meter polls etc.)
+        # can never stall the monitor audio -- that coupling was heard as ticks/hash
+        # whenever a meter reply landed. This thread does nothing but receive RTP and
+        # feed the player, and it never takes self.lock (the control loop's lock).
+        self.audio_thread = threading.Thread(target=self._audio_rx_loop,
+                                             name='rrclink-audio', daemon=True)
+        self.audio_thread.start()
+
+    def _audio_rx_loop(self):
+        sock = self.rtp_sock
+        while self.running:
+            try:
+                r, _, _ = select.select([sock], [], [], 0.1)
+                if not r:
+                    continue
+                while True:                              # drain the whole burst
+                    try:
+                        data, _ = sock.recvfrom(4096)
+                    except (BlockingIOError, InterruptedError):
+                        break
+                    except OSError:
+                        break
+                    try:
+                        self._handle_rtp(data)           # NB: no self.lock -- see start()
+                    except Exception as e:
+                        self.log(f'audio rx error (ignored): {e!r}')
+            except Exception as e:
+                self.log(f'audio rx loop error (ignored): {e!r}')
+                time.sleep(0.05)
 
     def _loop(self):
         next_frame = time.monotonic()
@@ -650,7 +691,11 @@ class RrcLink:
             # exception is logged and the loop carries on.
             try:
                 now = time.monotonic()
-                r, _, _ = select.select(self.socks, [], [], max(0, min(next_frame - now, 0.02)))
+                # RTP (audio) is handled on its own thread (_audio_rx_loop); this
+                # control loop watches only SIP + CMD, so CAT replies and SIP never
+                # share a thread with the monitor audio.
+                r, _, _ = select.select([self.sip_sock, self.cmd_sock], [], [],
+                                        max(0, min(next_frame - now, 0.02)))
                 for s in r:
                     # Drain EVERY datagram queued on this socket, not just one, so
                     # a burst (post-tune RTP, or a CAT client flooding the command
@@ -708,6 +753,16 @@ class RrcLink:
                                      f'qlen={self.mic_queue.qsize()}')
                         self._tx_log_t = now + 1.0
                         self._tx_incb = self._tx_pushed = self._tx_mic = self._tx_sil = 0
+                    # Keep a HELD key down: re-assert the down-edge ~every 0.8 s so
+                    # the box's ~2 s stuck-key timeout can't drop it mid-hold (needed
+                    # for straight-key tuning). Normal keying sends edges far more
+                    # often than this, so it only ever fires on a real hold; a safety
+                    # cap stops refreshing after _cw_hold_max so a truly stuck key
+                    # still releases.
+                    if (self._cw_is_down
+                            and (now - self._cw_down_start) < self._cw_hold_max
+                            and (now - self._cw_last_tx) >= 0.8):
+                        self.cw_key(True)
                     if now >= next_keepalive:
                         next_keepalive = now + 30
                         self._sip_send(b'\r\n\r\n')
