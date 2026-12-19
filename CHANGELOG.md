@@ -6,7 +6,44 @@ release candidates tested on the dev branch (1.1rc0). The running version is sho
 in the window title and on the Server tab, and is the single source in `k3panel.py`
 (`__version__`) that the build scripts read.
 
-## [1.1rc0] - Unreleased
+## [1.2rc1] - Unreleased
+
+Fixed
+- **ALC meter now peak-holds too.** The same ~4 Hz poll aliases the ALC bargraph
+  against the keyed CW envelope, so ALC gets the identical peak-hold-with-slow-decay
+  treatment as PWR — a steady reading during sending and no per-tick repaint storm.
+
+## [1.2rc0] - Unreleased
+
+Changed
+- **Receive audio runs on its own thread.** The RRC link previously handled SIP,
+  RTP (audio), and CAT replies on one select loop, so processing a meter reply
+  (`SM`/`BG`) briefly stalled the audio feed — heard as ticks/pops when the S-meter
+  changed, and as hash during transmit. RTP now has a dedicated receive thread that
+  does nothing but feed the monitor audio and never takes the control lock, so CAT
+  polling can no longer disturb the audio. (Meter poll rate is unchanged, so meters
+  stay responsive.)
+
+Fixed
+- **Transmit "hash" / click-pops traced to audio-playback underruns, not RF.** A
+  packet capture proved the received audio arrives clean (zero discontinuities on
+  the wire) while what k3panel *played* had regular glitches — all during keying,
+  and only with the meters on-screen. The meters repainting on the GUI thread were
+  starving the Python audio output callback (GIL contention) into underruns. Three
+  changes remove it: (1) the PWR meter now **peak-holds** instead of tracking the
+  K3's coarse bargraph, which the ~4 Hz poll aliases into a 0↔full flutter during
+  CW — so the bar shows a steady power level and stops animating every tick (this
+  also answers "why does PWR crash to the floor between elements"); (2) the meter
+  animation timer is eased from 33 ms to 50 ms; (3) the audio output now defaults to
+  high latency for more buffer margin against any brief GUI stall. (RX audio already
+  moved to its own thread, above.)
+- **Held straight key no longer cuts off at ~2 s.** The box releases a continuous
+  key-down after about 2 s if it receives no further edges; k3panel now re-asserts
+  the down-edge about every 0.8 s while a key is held, so you can hold for tuning
+  and testing (up to a 30 s safety cap). Normal keying sends edges far more often
+  than this, so it is unaffected.
+
+## [1.1] - 2026-12-19
 
 Fixed
 - **Garbled on-air CW (regression since v0.9.1 / commit 4ef6526).** Decoding packet

@@ -57,7 +57,7 @@ from PyQt6.QtWidgets import (                                      # noqa: E402
 
 # Single source of truth for the app version. The window title shows it, the
 # Server tab shows it, and the build scripts read it from here (see build/).
-__version__ = '1.2rc0'
+__version__ = '1.2rc1'
 
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
@@ -745,7 +745,7 @@ class K3Panel(QWidget):
 
         self.meter_ease = QTimer(self)             # fast: ease PWR/ALC bars smoothly
         self.meter_ease.timeout.connect(self._ease_meters)
-        self.meter_ease.start(33)
+        self.meter_ease.start(50)   # ~20 fps: smooth enough, lighter on the GUI thread
 
         # HaliKey PTT (note 31) arrives on the MIDI callback thread; marshal it
         # onto the GUI thread before touching the radio/PTT button.
@@ -2381,7 +2381,11 @@ class K3Panel(QWidget):
             return
         indev = self.in_combo.currentData()
         outdev = self.out_combo.currentData()
-        lat = self.lat_combo.currentData()
+        # Default the output to HIGH latency (more PortAudio buffering) so a brief
+        # GUI-thread stall -- e.g. a burst of meter repaints -- can't starve the
+        # Python output callback into an underrun (heard as a click/pop). The
+        # explicit Low/High choices in the dropdown still win if the operator sets one.
+        lat = self.lat_combo.currentData() or 'high'
         frames = max(1, self.jitter_spin.value() // 20)
         kw = dict(mic=True, buffer_frames=frames, in_device=indev, out_device=outdev,
                   log=lambda m: self.status.setText(str(m)))
@@ -2703,7 +2707,13 @@ class K3Panel(QWidget):
                 return
             bars = int(val[:2])
             if self._m_state == 'ALC':             # ALC bargraph (K3: 0-7)
-                self.alc_meter.set_target(min(7, bars))   # eased by the meter-ease timer
+                # Peak-hold like PWR: the ALC bargraph is polled against the same
+                # keyed envelope, so hold the peak with a slow decay rather than
+                # tracking the raw 0<->full flutter (steady reading + no repaint storm).
+                a = min(7, bars)
+                hold = getattr(self, '_alc_hold', 0.0)
+                self._alc_hold = a if a >= hold else max(a, hold * 0.7)
+                self.alc_meter.set_target(self._alc_hold)   # eased by the meter-ease timer
             else:                                  # forward power -> estimated watts
                 self._pwr_bars = bars
                 # The K3 reports only a 0-12 bargraph, too coarse to tell 5 W from
@@ -2715,7 +2725,18 @@ class K3Panel(QWidget):
                 fs = 12 if pc <= 10 else 120
                 watts = bars / 12.0 * fs
                 self.pwr_meter.set_disp_max(fs)
-                self.pwr_meter.set_target(min(fs, watts))  # eased by the meter-ease timer
+                # Peak-hold the PWR reading. The K3's 0-12 bargraph, polled ~4x/s,
+                # aliases the keyed CW envelope -- a poll lands on a key-down (full)
+                # or a gap (zero) at random, so the raw reading crashes to the floor
+                # between elements. Holding the peak with a slow decay shows a steady
+                # "you're putting out ~X W" level, AND stops the smooth bar from
+                # animating 0<->full every tick. That repaint storm on the GUI thread
+                # was starving the (Python) audio callback of the GIL -> playback
+                # underruns, heard as hash. (ALC already behaves like a peak reading.)
+                w = min(fs, watts)
+                hold = getattr(self, '_pwr_hold', 0.0)
+                self._pwr_hold = w if w >= hold else max(w, hold * 0.7)
+                self.pwr_meter.set_target(self._pwr_hold)  # eased by the meter-ease timer
         elif base == 'SW' and val.isdigit() and self._was_tx:
             # SWR only means something with steady forward power. At key-up and
             # key-down the K3 reports a bogus near-max SWR (forward power ~0), so
@@ -2757,6 +2778,8 @@ class K3Panel(QWidget):
             if self._was_tx:                         # confirmed RX: clear TX meters
                 self._was_tx = False
                 self._pwr_bars = 0
+                self._pwr_hold = 0.0                  # clear the peak-holds on RX
+                self._alc_hold = 0.0
                 self.pwr_meter.reset()               # ease PWR/ALC down smoothly to idle
                 self.alc_meter.reset()
                 self.swr_meter.setValue(0); self.swr_meter.setFormat('SWR —')
