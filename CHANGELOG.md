@@ -6,6 +6,31 @@ release candidates tested on the dev branch (1.1rc0). The running version is sho
 in the window title and on the Server tab, and is the single source in `k3panel.py`
 (`__version__`) that the build scripts read.
 
+## [1.3rc1] - Unreleased
+
+Changed
+- **PowerMate knob now works on Linux too.** The reader picks a backend by platform:
+  hidapi on Windows/macOS, and **python-evdev on Linux** — where the kernel's own
+  `powermate` driver claims the device and exposes it as an input-event device
+  (REL_DIAL + BTN_0) that hidapi can't open. Same knob behavior everywhere. Linux
+  needs `pip install evdev` and read access to the event device (udev rule
+  `SUBSYSTEM=="input", ATTRS{idVendor}=="077d", TAG+="uaccess"`). The probe and the
+  packaged-build dependencies were updated to match.
+
+## [1.3rc0] - Unreleased
+
+Added
+- **Griffin PowerMate USB knob support.** A new "Knob" row on the Radio tab enables the
+  PowerMate as a control for **tuning, RIT, or CW speed**. Tap the knob to cycle
+  Tune → RIT → WPM (or pick it from the dropdown); **press-and-turn** for fine steps
+  (1 Hz / 1 WPM). A dedicated **Step** dropdown (1–1000 Hz, default 10) sets the per-
+  detent size for Tune and RIT, independent of the frequency display's underlined
+  digit; WPM is always 1/detent. Fast spins accelerate naturally. The reader runs in a
+  background thread and keeps retrying, so the knob can be plugged in after launch;
+  if hidapi or the device is absent, k3panel is unaffected. Needs `hidapi`
+  (`pip install hidapi`); bundled in the packaged builds. New module `powermate.py`
+  plus a standalone `powermate_probe.py` to verify the device.
+
 ## [1.2] - 2026-12-19
 
 This release eliminates the transmit "hash"/clicking, adds station-safety and

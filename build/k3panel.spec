@@ -37,8 +37,9 @@ a = Analysis(
     pathex=[ROOT],
     binaries=[],
     datas=[(os.path.join(ASSETS, 'k3panel.png'), '.')],
-    hiddenimports=['catbridge', 'rrclink', 'vailkeyer', 'sounddevice', 'numpy',
-                   'rtmidi', 'serial'],
+    hiddenimports=(['catbridge', 'rrclink', 'vailkeyer', 'powermate', 'sounddevice',
+                    'numpy', 'rtmidi', 'serial']
+                   + (['evdev'] if sys.platform.startswith('linux') else ['hid'])),
     hookspath=[],
     runtime_hooks=[],
     excludes=[],

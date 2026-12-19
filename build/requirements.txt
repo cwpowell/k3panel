@@ -3,4 +3,6 @@ numpy>=1.24
 sounddevice>=0.4.6
 python-rtmidi>=1.5
 pyserial>=3.5
+hidapi>=0.14; sys_platform != "linux"
+evdev>=1.6; sys_platform == "linux"
 pyinstaller>=6.0

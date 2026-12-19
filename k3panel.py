@@ -57,7 +57,7 @@ from PyQt6.QtWidgets import (                                      # noqa: E402
 
 # Single source of truth for the app version. The window title shows it, the
 # Server tab shows it, and the build scripts read it from here (see build/).
-__version__ = '1.2'
+__version__ = '1.3'
 
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
@@ -726,6 +726,10 @@ class K3Panel(QWidget):
         self._tx_start = 0.0                        # monotonic time TX began (SWR settle)
         self._rit_off = 0                          # RIT/XIT offset in Hz
         self._rit_step = 10                        # Hz per +/- click or wheel notch
+        self.powermate = None                      # Griffin PowerMate knob (lazy)
+        self._knob_fine = False                    # True while the knob button is held
+        self._knob_turned = False                  # rotation seen during a button hold
+        self._knob_press_t = 0.0
         self._connect_btns = []
         self._vox_keyed = False                    # True while VOX is holding the radio keyed
         self._vox_deadline = 0.0                   # hang timer
@@ -1065,6 +1069,35 @@ class K3Panel(QWidget):
             row.addWidget(wdg)
         row.addStretch(1)
         grid.addLayout(row, 2, 0, 1, 6)
+
+        # ---- PowerMate knob ----
+        self.knob_enable = QCheckBox('Knob')
+        self.knob_enable.setToolTip('Use a Griffin PowerMate USB knob to tune, adjust RIT, or '
+                                    'change CW speed. Tap the knob to switch function; '
+                                    'press-and-turn for fine (1 Hz / 1 WPM) steps.')
+        self.knob_enable.toggled.connect(self._on_knob_enable)
+        self.knob_func = QComboBox(); self.knob_func.setFixedWidth(68)
+        self.knob_func.addItem('Tune', 'tune'); self.knob_func.addItem('RIT', 'rit')
+        self.knob_func.addItem('WPM', 'wpm')
+        self.knob_func.setToolTip('What the knob adjusts. Tapping the knob also cycles this.')
+        self.knob_func.activated.connect(self._on_knob_func)
+        self.knob_step = QComboBox(); self.knob_step.setFixedWidth(82)
+        for hz in (1, 5, 10, 15, 25, 50, 100, 500, 1000):
+            self.knob_step.addItem(f'{hz} Hz', hz)
+        self.knob_step.setCurrentIndex(2)          # 10 Hz
+        self.knob_step.setToolTip('Step per detent when the knob tunes or adjusts RIT — '
+                                  'independent of the underlined digit. WPM is always 1/detent; '
+                                  'hold the knob for 1 Hz fine steps.')
+        self.knob_step.activated.connect(
+            lambda _=0: (self.settings.setValue('knob_step', self.knob_step.currentData()),
+                         self.settings.sync()))
+        self.knob_status = QLabel('off'); self.knob_status.setFixedWidth(96)
+        self.knob_status.setStyleSheet('color:#888;')
+        krow = QHBoxLayout()
+        krow.addWidget(self.knob_enable); krow.addWidget(self.knob_func)
+        krow.addWidget(QLabel('Step')); krow.addWidget(self.knob_step)
+        krow.addWidget(self.knob_status); krow.addStretch(1)
+        grid.addLayout(krow, 3, 0, 1, 6)
         return g
 
     def _bar(self, rng, fmt):
@@ -1835,6 +1868,16 @@ class K3Panel(QWidget):
             self.tcp_bind.setCurrentIndex(i)
         self.serial_edit.setText(s.value('bridge_serials', '') or '')
         self.bridge_auto.setChecked(s.value('bridge_auto', 'true') in (True, 'true'))
+        # PowerMate knob
+        kstep = int(s.value('knob_step', 10))
+        ki = self.knob_step.findData(kstep)
+        if ki >= 0:
+            self.knob_step.setCurrentIndex(ki)
+        kf = self.knob_func.findData(s.value('knob_func', 'tune'))
+        if kf >= 0:
+            self.knob_func.setCurrentIndex(kf)
+        if s.value('knob_enable', 'false') in (True, 'true'):
+            self.knob_enable.setChecked(True)      # toggled -> _on_knob_enable starts it
         self.vox_thresh.setValue(int(s.value('vox_thresh', 20)))
         self.vox_hang.setValue(int(s.value('vox_hang', 600)))
         self.swmic.setValue(int(s.value('sw_mic', 100)))
@@ -2385,20 +2428,112 @@ class K3Panel(QWidget):
         sign = '+' if hz > 0 else '-' if hz < 0 else ''
         return f'{sign}{abs(hz)} Hz'
 
-    def _rit_bump(self, delta):                    # absolute RO in _rit_step Hz steps
+    def _rit_bump(self, delta):                    # +/- buttons / wheel: _rit_step Hz
+        self._rit_adjust(delta * self._rit_step)
+
+    def _rit_adjust(self, hz):                     # absolute RO, shift by hz
         # An RO offset only shifts RX when RIT (or XIT) is engaged -- otherwise the
         # pitch never changes, which looks like "it did nothing". So engage RIT if
         # neither is on. setChecked() does not emit clicked(), so we send RT1 here.
         if not (self.rit_btn.isChecked() or self.xit_btn.isChecked()):
             self.rit_btn.setChecked(True)
             self.radio.send('RT1;')
-        self._rit_off = max(-9999, min(9999, self._rit_off + delta * self._rit_step))
+        self._rit_off = max(-9999, min(9999, self._rit_off + int(hz)))
         s = '-' if self._rit_off < 0 else '+'
         self.radio.send(f'RO{s}{abs(self._rit_off):04d};')
         self.radio.send('RO;')                     # read back so the label is confirmed
         self.rit_off.setText(self._fmt_off(self._rit_off))
         self._update_rit_style()
         self.status.setText(f'RIT {self._fmt_off(self._rit_off)}')
+
+    # ---------- PowerMate knob ----------
+    def _on_knob_enable(self, on):
+        self.settings.setValue('knob_enable', 'true' if on else 'false'); self.settings.sync()
+        if on:
+            if self.powermate is None:
+                try:
+                    from powermate import PowerMate
+                except Exception as e:
+                    self.knob_status.setText('unavailable')
+                    self.status.setText(f'Knob: {e}')
+                    return
+                self.powermate = PowerMate()
+                self.powermate.rotated.connect(self._knob_rotated)
+                self.powermate.pressed.connect(self._knob_pressed)
+                self.powermate.status.connect(self._knob_status_update)
+            if not self.powermate.available():
+                import sys as _sys
+                pkg = 'evdev' if _sys.platform.startswith('linux') else 'hidapi'
+                self.knob_status.setText(f'no {pkg}')
+                self.status.setText(f'Knob needs {pkg}: pip install {pkg}')
+                return
+            self.powermate.start()
+        else:
+            if self.powermate is not None:
+                self.powermate.stop()
+            self.knob_status.setText('off')
+
+    def _knob_status_update(self, s):
+        import sys as _sys
+        nopkg = 'no evdev' if _sys.platform.startswith('linux') else 'no hidapi'
+        self.knob_status.setText({'connected': 'connected',
+                                  'waiting': 'waiting…',
+                                  'no access': 'no access',
+                                  'unavailable': nopkg}.get(s, s))
+
+    def _on_knob_func(self, _=0):
+        self.settings.setValue('knob_func', self.knob_func.currentData()); self.settings.sync()
+        self.status.setText(f'Knob: {self.knob_func.currentText()}')
+
+    def _knob_pressed(self, down):
+        if down:
+            self._knob_press_t = time.monotonic()
+            self._knob_turned = False
+            self._knob_fine = True
+        else:
+            self._knob_fine = False
+            # A quick tap with no turning cycles the function; a hold (or press-and-
+            # turn) was a fine-tune gesture and must not switch.
+            if (time.monotonic() - self._knob_press_t) < 0.4 and not self._knob_turned:
+                i = (self.knob_func.currentIndex() + 1) % self.knob_func.count()
+                self.knob_func.setCurrentIndex(i)
+                self._on_knob_func()
+
+    def _knob_rotated(self, delta):
+        if not self.radio.connected:
+            return
+        self._knob_turned = True
+        func = self.knob_func.currentData()
+        if func == 'wpm':
+            self._knob_wpm(delta)
+            return
+        step = 1 if self._knob_fine else (self.knob_step.currentData() or 10)
+        hz = delta * step
+        if func == 'rit':
+            self._rit_adjust(hz)
+        else:
+            self._tune_by(hz)
+
+    def _tune_by(self, hz):
+        self.vfoa.set_hz(self.vfoa.hz + int(hz))   # clamps internally; emits no signal
+        self.radio.send(f'FA{self.vfoa.hz:011d};')
+
+    def _knob_wpm(self, delta):
+        v = max(8, min(99, self._cw_wpm + int(delta)))
+        if v == self._cw_wpm:
+            return
+        self._cw_wpm = v
+        self.radio.send(f'KS{v:03d};'); self.radio.set_cw_wpm(v)
+        if self.keyer is not None:
+            self.keyer.set_wpm(v)
+        if self._iambic is not None:
+            self._iambic.set_wpm(v)
+        self.settings.setValue('cw_wpm', v); self.settings.sync()
+        if self.cw_macros is not None:
+            self.cw_macros.wpm.blockSignals(True)
+            self.cw_macros.wpm.setEditText(str(v))
+            self.cw_macros.wpm.blockSignals(False)
+        self.status.setText(f'WPM {v}')
 
     def _rit_clear(self):
         self._rit_off = 0
@@ -2954,6 +3089,8 @@ class K3Panel(QWidget):
             self.audio.close()
         if self.spot is not None:
             self.spot.stop(); self.spot = None
+        if self.powermate is not None:
+            self.powermate.stop()
         if self.keyer is not None:
             self.keyer.close()
         self.stop_software_keyer()                  # stop iambic keyer + local sidetone
