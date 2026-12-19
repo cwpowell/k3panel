@@ -57,7 +57,7 @@ from PyQt6.QtWidgets import (                                      # noqa: E402
 
 # Single source of truth for the app version. The window title shows it, the
 # Server tab shows it, and the build scripts read it from here (see build/).
-__version__ = '1.3'
+__version__ = '1.4'
 
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
@@ -404,6 +404,7 @@ class K3Radio(QObject):
         # clients see only the replies to their own queries -> clean lines.
         self._pending = []                       # list of (key, origin, monotonic_ts)
         self._send_lock = threading.Lock()
+        self._cw_tx_lock = threading.Lock()      # serialize CW macro bursts
         self.on_client_reply = None              # callable(origin, reply_str)
 
     def _query_key(self, cmd):
@@ -528,13 +529,14 @@ class K3Radio(QObject):
     def send_cw(self, text, wpm=None):
         # Key CW text through the K3 keyer, per the KY command spec:
         #   SET format 'KY*[text];' where * is one blank (normal) or 'W' (wait).
-        # [text] is 0-24 characters. For text that fits in the 24-char buffer we
-        # send a single 'KY text;' (one blank, no trailing space). For longer
-        # text we split on word boundaries into <=24-char pieces and send each as
-        # 'KYW<piece>;': the 'W' makes the K3 finish sending each piece before it
-        # processes the next, so the buffer never overflows and no characters are
-        # dropped from the start or end. All of this runs on a short daemon thread
-        # so a macro press can never stall the GUI, even on a slow/remote link.
+        # We always use the 'W' (wait) form, in <=24-char word-boundary pieces: 'W'
+        # makes the K3 finish the current piece before accepting the next, so it
+        # QUEUES instead of discarding. The old non-wait 'KY ' form for short text
+        # was silently dropped whenever the keyer buffer was still busy -- that is
+        # why a button or function key pressed during an ongoing send, or in quick
+        # succession, sometimes "did nothing". A per-radio lock serializes bursts so
+        # two quick presses can't interleave their CAT writes; it runs on a short
+        # daemon thread so a press never stalls the GUI, even on a slow remote link.
         if not self.link:
             return
         text = (text or '').upper().strip()
@@ -542,24 +544,22 @@ class K3Radio(QObject):
             return
 
         def worker():
-            try:
-                if wpm:
-                    self.send(f'KS{max(8, min(99, int(wpm))):03d};')
-                if len(text) <= 24:
-                    self.send(f'KY {text};')
-                    return
-                rest = text
-                while rest:
-                    if len(rest) <= 24:
-                        piece, rest = rest, ''
-                    else:
-                        cut = rest.rfind(' ', 0, 25)
-                        if cut <= 0:
-                            cut = 24
-                        piece, rest = rest[:cut], rest[cut:].lstrip()
-                    self.send(f'KYW{piece};')
-            except Exception:
-                pass
+            with self._cw_tx_lock:
+                try:
+                    if wpm:
+                        self.send(f'KS{max(8, min(99, int(wpm))):03d};')
+                    rest = text
+                    while rest:
+                        if len(rest) <= 24:
+                            piece, rest = rest, ''
+                        else:
+                            cut = rest.rfind(' ', 0, 25)
+                            if cut <= 0:
+                                cut = 24
+                            piece, rest = rest[:cut], rest[cut:].lstrip()
+                        self.send(f'KYW{piece};')
+                except Exception:
+                    pass
         threading.Thread(target=worker, daemon=True).start()
 
     def cw_key(self, down, at=None):
@@ -726,6 +726,7 @@ class K3Panel(QWidget):
         self._tx_start = 0.0                        # monotonic time TX began (SWR settle)
         self._rit_off = 0                          # RIT/XIT offset in Hz
         self._rit_step = 10                        # Hz per +/- click or wheel notch
+        self._presence_timer = None                # WSJT-X Heartbeat/Status emitter
         self.powermate = None                      # Griffin PowerMate knob (lazy)
         self._knob_fine = False                    # True while the knob button is held
         self._knob_turned = False                  # rotation seen during a button hold
@@ -1882,6 +1883,7 @@ class K3Panel(QWidget):
         self.vox_hang.setValue(int(s.value('vox_hang', 600)))
         self.swmic.setValue(int(s.value('sw_mic', 100)))
         self._set_atu_display()
+        self._update_presence_timer()              # start WSJT-X Heartbeat/Status if enabled
 
     def _restore_combo(self, combo, value):
         if value in (None, -1, '-1', ''):
@@ -2535,6 +2537,37 @@ class K3Panel(QWidget):
             self.cw_macros.wpm.blockSignals(False)
         self.status.setText(f'WPM {v}')
 
+    # ---------- WSJT-X presence (so JTAlert / N1MM accept logged QSOs) ----------
+    def _update_presence_timer(self):
+        """Start or stop the Heartbeat/Status emitter to match the UDP-logging setting."""
+        want = self.settings.value('log_udp_enable', 'true') in (True, 'true')
+        if want and self._presence_timer is None:
+            self._presence_timer = QTimer(self)
+            self._presence_timer.timeout.connect(self._send_presence)
+            self._presence_timer.start(15000)      # WSJT-X heartbeats every 15 s
+            self._send_presence()                  # announce right away
+        elif not want and self._presence_timer is not None:
+            self._presence_timer.stop(); self._presence_timer = None
+
+    def _send_presence(self):
+        s = self.settings
+        if s.value('log_udp_enable', 'true') not in (True, 'true'):
+            return
+        try:
+            import wsjtxlog as W
+            ident = s.value('log_udp_id', 'k3panel') or 'k3panel'
+            host = s.value('log_udp_host', '127.0.0.1') or '127.0.0.1'
+            port = int(s.value('log_udp_port', 2237))
+            freq = int(getattr(self.vfoa, 'hz', 0) or 0)
+            md = self.radio.params.get('MD', '3') if self.radio else '3'
+            mode = W.mode_for_md(md)
+            mycall = s.value('cw_mycall', '') or ''
+            W.send_udp(host, port,
+                       W.heartbeat(ident),
+                       W.status(ident, freq, mode, mycall))
+        except Exception:
+            pass
+
     def _rit_clear(self):
         self._rit_off = 0
         self.radio.send('RC;')
@@ -3089,6 +3122,8 @@ class K3Panel(QWidget):
             self.audio.close()
         if self.spot is not None:
             self.spot.stop(); self.spot = None
+        if self._presence_timer is not None:
+            self._presence_timer.stop(); self._presence_timer = None
         if self.powermate is not None:
             self.powermate.stop()
         if self.keyer is not None:
@@ -3112,12 +3147,12 @@ class K3Panel(QWidget):
 class CWMacros(QWidget):
     """Separate CW control window: a CW tab with a variable grid of programmable
     macro buttons, plus a Settings tab. Macro text expands tags at send time:
-      <MYCALL> <CALL> <RST> <CNTR> <INCR> <DECR> <CLRLOG>
+      <MYCALL> <CALL> <RST> <CNTR> <INCR> <DECR> <CLRLOG> <LOG>
       prosigns <KN> <AR> <BT> <AS> <SK> <VE>  (K3 KY chars ( + = % * !)
     Macros, grid size, station call, serial and keyer speed persist in QSettings.
     Sending uses the K3 keyer (KY)."""
     LAYOUT_VER = 3                      # bump when the layout shrinks, to re-fit old windows
-    TAGS = ('MYCALL', 'CALL', 'RST', 'CNTR', 'INCR', 'DECR', 'CLRLOG',
+    TAGS = ('MYCALL', 'CALL', 'RST', 'CNTR', 'INCR', 'DECR', 'CLRLOG', 'LOG',
             'KN', 'AR', 'BT', 'AS', 'SK', 'VE')
     PROSIGNS = {'KN': '(', 'AR': '+', 'BT': '=', 'AS': '%', 'SK': '*', 'VE': '!'}
     # Every integer WPM — CW speed matching when answering a station is exacting.
@@ -3153,8 +3188,11 @@ class CWMacros(QWidget):
         self.rows = max(1, min(8, self._int('cw_rows', 3)))
         self.cols = max(1, min(8, self._int('cw_cols', 4)))
         self.macros = self._load_macros()
+        self.fkeymap = self._load_fkeymap()        # {'F1': macro-index, ...}
+        self.fkey_combos = []
         self.buttons = []
         self._build()
+        self._install_fkeys()
 
     def _int(self, key, default):
         try:
@@ -3230,19 +3268,13 @@ class CWMacros(QWidget):
         stop = QPushButton('Stop'); stop.clicked.connect(self._stop)
         stop.setStyleSheet('background-color: #e53935; color: white;')
         top.addWidget(stop)
+        logset = QPushButton('Log…'); logset.setToolTip('Set where logged QSOs go: '
+                                                        'UDP host/port and the local ADIF file.')
+        logset.clicked.connect(self._log_setup)
+        top.addWidget(logset)
         lay.addLayout(top)
 
-        qso = QHBoxLayout()
-        qso.addWidget(QLabel('Call'))
-        self.call_entry = QLineEdit(); self.call_entry.setFixedWidth(90); qso.addWidget(self.call_entry)
-        qso.addWidget(QLabel('RST'))
-        self.rst_entry = QLineEdit('599'); self.rst_entry.setFixedWidth(50); qso.addWidget(self.rst_entry)
-        qso.addWidget(QLabel('Nr'))
-        self.nr_entry = QLineEdit(str(self.serial)); self.nr_entry.setFixedWidth(64); qso.addWidget(self.nr_entry)
-        self.nr_entry.editingFinished.connect(self._on_nr_edited)
-        qso.addStretch(1)
-        lay.addLayout(qso)
-
+        # Macro buttons first; the QSO entry lines sit below them.
         self.grid_host = QWidget(); self.grid_lay = QGridLayout(self.grid_host)
         self.grid_lay.setContentsMargins(0, 0, 0, 0); self.grid_lay.setSpacing(5)
         grow = QHBoxLayout(); grow.setContentsMargins(0, 0, 0, 0)
@@ -3250,18 +3282,42 @@ class CWMacros(QWidget):
         lay.addLayout(grow)
         self._rebuild_grid()
 
+        qso = QHBoxLayout()
+        qso.addWidget(QLabel('Call'))
+        self.call_entry = QLineEdit(); self.call_entry.setFixedWidth(84); qso.addWidget(self.call_entry)
+        qso.addWidget(QLabel('RST'))
+        self.rst_entry = QLineEdit('599'); self.rst_entry.setFixedWidth(42); qso.addWidget(self.rst_entry)
+        qso.addWidget(QLabel('R'))                 # RST received (for the log)
+        self.rst_r_entry = QLineEdit('599'); self.rst_r_entry.setFixedWidth(42); qso.addWidget(self.rst_r_entry)
+        qso.addWidget(QLabel('Nr'))
+        self.nr_entry = QLineEdit(str(self.serial)); self.nr_entry.setFixedWidth(54); qso.addWidget(self.nr_entry)
+        self.nr_entry.editingFinished.connect(self._on_nr_edited)
+        self.log_btn = QPushButton('Log'); self.log_btn.setFixedWidth(46)
+        self.log_btn.setToolTip('Log this QSO: send it to your logging program over UDP '
+                                '(WSJT-X protocol) and append it to the local ADIF file. '
+                                'Date/time/frequency/band/mode are filled in automatically.')
+        self.log_btn.clicked.connect(self._log_qso)
+        qso.addWidget(self.log_btn)
+        qso.addStretch(1)
+        lay.addLayout(qso)
+
+        # Optional "friendly" exchange fields -- blank ones are left out of the log.
+        fr = QHBoxLayout()
+        fr.addWidget(QLabel('Name'))
+        self.name_entry = QLineEdit(); self.name_entry.setFixedWidth(84); fr.addWidget(self.name_entry)
+        fr.addWidget(QLabel('QTH'))
+        self.qth_entry = QLineEdit(); self.qth_entry.setFixedWidth(104); fr.addWidget(self.qth_entry)
+        fr.addWidget(QLabel('Cmt'))
+        self.cmt_entry = QLineEdit(); fr.addWidget(self.cmt_entry, 1)
+        lay.addLayout(fr)
+
         self.entry = QLineEdit(); self.entry.setPlaceholderText('Type CW → Enter')
         self.entry.returnPressed.connect(self._send_typed)
         lay.addWidget(self.entry)
         self.sent_lbl = QLabel(''); self.sent_lbl.setStyleSheet('color: gray;')
         self.sent_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         lay.addWidget(self.sent_lbl)
-        note = QLabel('Tags: <MYCALL> <CALL> <RST> <CNTR> <INCR> <DECR> <CLRLOG> · '
-                      'prosigns <KN> <AR> <BT> <AS> <SK> <VE>. Edit buttons on the Edit tab '
-                      '(or right-click a button).')
-        note.setStyleSheet('color: gray;'); note.setWordWrap(True)
-        note.setMaximumWidth(340)        # don't let the long tag list drive the window wide
-        lay.addWidget(note)
+
         lay.addStretch(1)
         return w
 
@@ -3720,13 +3776,177 @@ class CWMacros(QWidget):
 
     # ---------- helpers ----------
     def _refresh_buttons(self):
+        rev = {v: k for k, v in self.fkeymap.items()}
         for i, b in enumerate(self.buttons):
             label, value = self.macros[i]
-            b.setText(label or f'({i + 1})')
-            b.setToolTip(value or '(empty — right-click to set)')
+            fk = rev.get(i)
+            text = label or f'({i + 1})'
+            b.setText(f'{fk}·{text}' if fk else text)
+            tip = value or '(empty — right-click to set)'
+            b.setToolTip(f'[{fk}]  {tip}' if fk else tip)
+
+    # ---------- function-key mapping (F1..F12 -> macro) ----------
+    FKEYS = tuple(f'F{n}' for n in range(1, 13))
+
+    def _load_fkeymap(self):
+        raw = self.s.value('cw_fkeymap', '')
+        if raw:
+            try:
+                d = json.loads(raw)
+                return {k: int(v) for k, v in d.items() if k in self.FKEYS}
+            except Exception:
+                pass
+        return {}
+
+    def _save_fkeymap(self):
+        self.s.setValue('cw_fkeymap', json.dumps(self.fkeymap)); self.s.sync()
+
+    def _install_fkeys(self):
+        self._fk_shortcuts = []
+        for name in self.FKEYS:
+            sc = QShortcut(QKeySequence(name), self)
+            sc.setContext(Qt.ShortcutContext.ApplicationShortcut)   # fire from any k3panel window
+            sc.activated.connect(lambda n=name: self._fire_fkey(n))
+            self._fk_shortcuts.append(sc)
+
+    def _fire_fkey(self, name):
+        idx = self.fkeymap.get(name)
+        if idx is not None and 0 <= idx < len(self.macros):
+            self._send(self.macros[idx][1])
+
+    def _on_fkey_assign(self, i, combo):
+        key = combo.currentText()
+        for k, v in list(self.fkeymap.items()):     # this macro loses any prior key
+            if v == i:
+                del self.fkeymap[k]
+        if key in self.FKEYS:                        # a key maps to exactly one macro
+            self.fkeymap[key] = i
+        self._save_fkeymap()
+        self._refresh_buttons()
+        self._refresh_fkey_combos()
+
+    def _refresh_fkey_combos(self):
+        rev = {v: k for k, v in self.fkeymap.items()}
+        for i, combo in enumerate(self.fkey_combos):
+            want = rev.get(i, '—')
+            if combo.currentText() != want:
+                combo.blockSignals(True); combo.setCurrentText(want); combo.blockSignals(False)
 
     def mycall(self):
         return self.mycall_edit.text().strip().upper()
+
+    # ---------- QSO logging (WSJT-X UDP + local ADIF) ----------
+    def _log_setup(self):
+        import os
+        s = self.s
+        dlg = QDialog(self); dlg.setWindowTitle('QSO logging setup')
+        g = QGridLayout(dlg)
+        udp_cb = QCheckBox('Send to logging program over UDP (WSJT-X protocol)')
+        udp_cb.setChecked(s.value('log_udp_enable', 'true') in (True, 'true'))
+        host = QLineEdit(s.value('log_udp_host', '127.0.0.1') or '127.0.0.1')
+        port = QSpinBox(); port.setRange(1, 65535); port.setValue(int(s.value('log_udp_port', 2237)))
+        ident = QLineEdit(s.value('log_udp_id', 'k3panel') or 'k3panel')
+        n3_cb = QCheckBox('Send to N3FJP logger (ACLog / contest) over TCP')
+        n3_cb.setChecked(s.value('log_n3fjp_enable', 'false') in (True, 'true'))
+        n3_host = QLineEdit(s.value('log_n3fjp_host', '127.0.0.1') or '127.0.0.1')
+        n3_port = QSpinBox(); n3_port.setRange(1, 65535)
+        n3_port.setValue(int(s.value('log_n3fjp_port', 1100)))
+        adif_cb = QCheckBox('Append each QSO to a local ADIF file')
+        adif_cb.setChecked(s.value('log_adif_enable', 'true') in (True, 'true'))
+        adif_path = QLineEdit(s.value('log_adif_path', os.path.expanduser('~/k3panel_log.adi')))
+        g.addWidget(udp_cb, 0, 0, 1, 2)
+        g.addWidget(QLabel('Host'), 1, 0); g.addWidget(host, 1, 1)
+        g.addWidget(QLabel('Port'), 2, 0); g.addWidget(port, 2, 1)
+        g.addWidget(QLabel('Station id'), 3, 0); g.addWidget(ident, 3, 1)
+        g.addWidget(n3_cb, 4, 0, 1, 2)
+        g.addWidget(QLabel('N3FJP host'), 5, 0); g.addWidget(n3_host, 5, 1)
+        g.addWidget(QLabel('N3FJP port'), 6, 0); g.addWidget(n3_port, 6, 1)
+        g.addWidget(adif_cb, 7, 0, 1, 2)
+        g.addWidget(QLabel('ADIF file'), 8, 0); g.addWidget(adif_path, 8, 1)
+        hint = QLabel('UDP (WSJT-X) feeds CQRLOG and N1MM+ direct (2237). N3FJP uses its '
+                      'own TCP API (1100) — enable it in N3FJP under Settings → API.')
+        hint.setStyleSheet('color: gray;'); hint.setWordWrap(True); hint.setMaximumWidth(360)
+        g.addWidget(hint, 9, 0, 1, 2)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                              QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(dlg.accept); bb.rejected.connect(dlg.reject)
+        g.addWidget(bb, 10, 0, 1, 2)
+        host.setMinimumWidth(220); adif_path.setMinimumWidth(220)
+        if dlg.exec():
+            s.setValue('log_udp_enable', 'true' if udp_cb.isChecked() else 'false')
+            s.setValue('log_udp_host', host.text().strip() or '127.0.0.1')
+            s.setValue('log_udp_port', port.value())
+            s.setValue('log_udp_id', ident.text().strip() or 'k3panel')
+            s.setValue('log_n3fjp_enable', 'true' if n3_cb.isChecked() else 'false')
+            s.setValue('log_n3fjp_host', n3_host.text().strip() or '127.0.0.1')
+            s.setValue('log_n3fjp_port', n3_port.value())
+            s.setValue('log_adif_enable', 'true' if adif_cb.isChecked() else 'false')
+            s.setValue('log_adif_path', adif_path.text().strip() or
+                       os.path.expanduser('~/k3panel_log.adi'))
+            s.sync()
+            self.panel._update_presence_timer()
+
+    def _log_qso(self):
+        import os, datetime
+        import wsjtxlog as W
+        call = self.call_entry.text().strip().upper()
+        if not call:
+            self.sent_lbl.setText('Enter a call before logging.'); return
+        rst_s = self.rst_entry.text().strip() or '599'
+        rst_r = self.rst_r_entry.text().strip() or '599'
+        name = self.name_entry.text().strip()
+        qth = self.qth_entry.text().strip()
+        cmt = self.cmt_entry.text().strip()
+        mycall = self.mycall()
+        dt = datetime.datetime.now(datetime.timezone.utc)
+        freq_hz = int(getattr(self.panel.vfoa, 'hz', 0) or 0)
+        md = self.panel.radio.params.get('MD', '3') if self.panel.radio else '3'
+        mode = W.mode_for_md(md)
+        band = W.band_for_hz(freq_hz)
+        rec = W.adif_record([
+            ('call', call), ('qso_date', dt.strftime('%Y%m%d')),
+            ('time_on', dt.strftime('%H%M%S')), ('time_off', dt.strftime('%H%M%S')),
+            ('band', band), ('freq', f'{freq_hz/1e6:.6f}' if freq_hz else ''),
+            ('mode', mode), ('rst_sent', rst_s), ('rst_rcvd', rst_r),
+            ('name', name), ('qth', qth), ('comment', cmt),
+            ('station_callsign', mycall), ('operator', mycall)])
+        errs = []
+        s = self.s
+        if s.value('log_udp_enable', 'true') in (True, 'true'):
+            try:
+                ident = s.value('log_udp_id', 'k3panel') or 'k3panel'
+                m5 = W.qso_logged(dt, call, '', freq_hz, mode, rst_s, rst_r, '',
+                                  cmt, name, dt, mycall, mycall, '', ident=ident)
+                m12 = W.logged_adif(W.adif_file_text(rec), ident=ident)
+                W.send_udp(s.value('log_udp_host', '127.0.0.1') or '127.0.0.1',
+                           int(s.value('log_udp_port', 2237)), m5, m12)
+            except Exception as e:
+                errs.append(f'UDP: {e}')
+        if s.value('log_n3fjp_enable', 'false') in (True, 'true'):
+            try:
+                W.send_tcp(s.value('log_n3fjp_host', '127.0.0.1') or '127.0.0.1',
+                           int(s.value('log_n3fjp_port', 1100)), W.n3fjp_add_adif(rec))
+            except Exception as e:
+                errs.append(f'N3FJP: {e}')
+        if s.value('log_adif_enable', 'true') in (True, 'true'):
+            try:
+                path = s.value('log_adif_path', os.path.expanduser('~/k3panel_log.adi'))
+                new = not os.path.exists(path)
+                with open(path, 'a', encoding='utf-8') as f:
+                    if new:
+                        f.write('ADIF export from k3panel\n'
+                                '<adif_ver:5>3.1.0 <programid:7>k3panel <eoh>\n')
+                    f.write(rec)
+            except Exception as e:
+                errs.append(f'ADIF: {e}')
+        if errs:
+            self.sent_lbl.setText('Logged with errors — ' + '; '.join(errs))
+        else:
+            self.sent_lbl.setText(f'Logged {call}  {mode} {band}'.rstrip())
+        for w in (self.call_entry, self.name_entry, self.qth_entry, self.cmt_entry):
+            w.clear()
+        self.rst_entry.setText('599'); self.rst_r_entry.setText('599')
+        self.call_entry.setFocus()
 
     def set_serial(self, n):
         self.serial = max(1, min(99999, n))
@@ -3776,6 +3996,7 @@ class CWMacros(QWidget):
                 self.set_serial(self.serial + (1 if name == 'INCR' else -1))
             elif name == 'CLRLOG':
                 self.call_entry.clear(); self.rst_entry.setText('599')
+            # 'LOG' expands to nothing here; _send() logs the QSO after transmitting.
             return ''
         return re.sub(r'<([A-Za-z]+)>', tag, value)
 
@@ -3783,14 +4004,16 @@ class CWMacros(QWidget):
         self._send(self.macros[i][1])
 
     def _send(self, value):
+        do_log = re.search(r'<LOG>', value, re.I) is not None
         text = self.expand(value).strip()
-        if not text:
-            return
-        if not self.panel.radio.connected:
-            self.sent_lbl.setText('Not connected.')
-            return
-        self.panel.radio.send_cw(text, wpm=self.cur_wpm())
-        self.sent_lbl.setText('TX: ' + text)
+        if text:
+            if not self.panel.radio.connected:
+                self.sent_lbl.setText('Not connected.')
+                return                             # don't log a QSO we couldn't send
+            self.panel.radio.send_cw(text, wpm=self.cur_wpm())
+            self.sent_lbl.setText('TX: ' + text)
+        if do_log:
+            self._log_qso()                        # e.g. "TU <MYCALL> <LOG>" logs after sending
 
     def _send_typed(self):
         t = self.entry.text().strip()
@@ -3806,7 +4029,8 @@ class CWMacros(QWidget):
     def _edit_tab(self):
         w = QWidget(); lay = QVBoxLayout(w)
         hdr = QLabel('Edit macro buttons. Label is what shows on the button; '
-                     'CW text is what is sent. Changes save as you leave a field.')
+                     'CW text is what is sent; Key maps a function key (F1–F12) to the '
+                     'macro. Changes save as you leave a field.')
         hdr.setStyleSheet('color: gray;'); hdr.setWordWrap(True); lay.addWidget(hdr)
         self.edit_fields = []
         self.edit_host = QWidget(); self.edit_lay = QGridLayout(self.edit_host)
@@ -3827,9 +4051,12 @@ class CWMacros(QWidget):
             if it.widget():
                 it.widget().setParent(None)
         self.edit_fields = []
+        self.fkey_combos = []
+        rev = {v: k for k, v in self.fkeymap.items()}
         self.edit_lay.addWidget(QLabel('#'), 0, 0)
         self.edit_lay.addWidget(QLabel('Label'), 0, 1)
         self.edit_lay.addWidget(QLabel('CW text'), 0, 2)
+        self.edit_lay.addWidget(QLabel('Key'), 0, 3)
         for i in range(len(self.macros)):
             label, value = self.macros[i]
             self.edit_lay.addWidget(QLabel(str(i + 1)), i + 1, 0)
@@ -3839,7 +4066,15 @@ class CWMacros(QWidget):
             le_v.editingFinished.connect(lambda i=i: self._on_edit_field(i))
             self.edit_lay.addWidget(le_l, i + 1, 1)
             self.edit_lay.addWidget(le_v, i + 1, 2)
+            combo = QComboBox(); combo.setFixedWidth(56)
+            combo.addItem('—'); combo.addItems(self.FKEYS)
+            combo.setCurrentText(rev.get(i, '—'))
+            combo.setToolTip('Fire this macro from a function key (F1–F12). '
+                             'Each key maps to one macro.')
+            combo.activated.connect(lambda _=0, i=i, c=combo: self._on_fkey_assign(i, c))
+            self.edit_lay.addWidget(combo, i + 1, 3)
             self.edit_fields.append((le_l, le_v))
+            self.fkey_combos.append(combo)
 
     def _on_edit_field(self, i):
         if i >= len(self.edit_fields) or i >= len(self.macros):

@@ -6,30 +6,90 @@ release candidates tested on the dev branch (1.1rc0). The running version is sho
 in the window title and on the Server tab, and is the single source in `k3panel.py`
 (`__version__`) that the build scripts read.
 
-## [1.3rc1] - Unreleased
+## [1.4rc4] - Unreleased
 
-Changed
-- **PowerMate knob now works on Linux too.** The reader picks a backend by platform:
-  hidapi on Windows/macOS, and **python-evdev on Linux** — where the kernel's own
-  `powermate` driver claims the device and exposes it as an input-event device
-  (REL_DIAL + BTN_0) that hidapi can't open. Same knob behavior everywhere. Linux
-  needs `pip install evdev` and read access to the event device (udev rule
-  `SUBSYSTEM=="input", ATTRS{idVendor}=="077d", TAG+="uaccess"`). The probe and the
-  packaged-build dependencies were updated to match.
+Fixed
+- **Macro buttons / function keys occasionally not responding.** Short macros were sent
+  with the non-waiting `KY ` form, which the K3 **silently discards when its keyer
+  buffer is still busy** — so a macro pressed during an ongoing send (or two in quick
+  succession) could do nothing. All CW now goes out in the waiting `KYW` form, which the
+  radio queues instead of dropping, and bursts are serialized so two quick presses can't
+  interleave. Function keys now use an application-wide shortcut, so they fire whenever
+  any k3panel window is active rather than only when the CW window has focus.
 
-## [1.3rc0] - Unreleased
+## [1.4rc3] - Unreleased
 
 Added
-- **Griffin PowerMate USB knob support.** A new "Knob" row on the Radio tab enables the
+- **Function-key macros (F1–F12).** The Edit tab gains a **Key** column: pick a function
+  key for any macro and that key fires it from anywhere in the CW window. Each key maps
+  to one macro; the assignment persists and the mapped key shows on the button (e.g.
+  `F1·CQ`). Great for fast exchanges without reaching for the mouse.
+
+Changed
+- **CW tab order:** the macro buttons are now at the top, with the three entry lines
+  (Call row, Name row, type-in box) below them.
+
+## [1.4rc2] - Unreleased
+
+Added
+- **`<LOG>` macro tag.** Put `<LOG>` in any macro to log the QSO as part of sending it —
+  e.g. `TU <MYCALL> <LOG>` sends your sign-off and logs the contact in one keystroke, no
+  separate button press. It transmits nothing itself and logs after the rest of the macro
+  is sent (skipped if you're not connected).
+
+Changed
+- **CW tab decluttered.** The tag/prosign reference line is removed from the CW tab (it
+  remains on the Edit tab, which now also lists `<LOG>`). The QSO fields and the type-in
+  box are regrouped: **Call row → Name row → text entry**, with the macro buttons below.
+  The **Log** button stays at the end of the Call row.
+
+## [1.4rc1] - Unreleased
+
+Added
+- **N1MM+ / JTAlert compatibility (WSJT-X presence).** While UDP logging is enabled,
+  k3panel now periodically sends WSJT-X **Heartbeat** and **Status** messages so that
+  JTAlert and N1MM+ recognize it as a live instance and will accept the logged QSO —
+  previously those programs ignored a QSO from an instance they'd never "seen." This
+  also fixes the DXKeeper-via-JTAlert path. CQRLOG (which listens directly) worked
+  already.
+- **Direct logging to N3FJP.** A second, independent target in the Log… dialog sends
+  the QSO to N3FJP's own TCP API (`<CMD><ADDADIFRECORD>…`, default port 1100 — enable
+  the API in N3FJP under Settings → API). No JTAlert needed.
+
+Changed
+- WSJT-X messages now use schema 3 (Qt_5_4), matching current WSJT-X.
+
+## [1.4rc0] - Unreleased
+
+Added
+- **QSO logging from the CW macro window.** A new **Log** button logs the current
+  contact: it sends the standard WSJT-X UDP messages ("QSO Logged" type 5 and
+  "Logged ADIF" type 12) to your logging program, and appends the QSO to a local
+  ADIF file as a backup. Date, time (UTC), frequency, band and mode are filled in
+  from the radio automatically; you just enter the call and RSTs. Optional
+  **Name / QTH / Comment** fields on a second row support a "friendly" ragchew log
+  (blank fields are omitted). A **Log…** button sets the UDP host/port (default
+  127.0.0.1:2237), station id, and the ADIF file path (default ~/k3panel_log.adi);
+  either destination can be turned off. New module `wsjtxlog.py` (standard library
+  only). Verified against the WSJT-X wire format by byte-level round-trip.
+
+## [1.3] - 2026-12-19
+
+Added
+- **Griffin PowerMate USB knob support.** A "Knob" row on the Radio tab enables the
   PowerMate as a control for **tuning, RIT, or CW speed**. Tap the knob to cycle
   Tune → RIT → WPM (or pick it from the dropdown); **press-and-turn** for fine steps
   (1 Hz / 1 WPM). A dedicated **Step** dropdown (1–1000 Hz, default 10) sets the per-
   detent size for Tune and RIT, independent of the frequency display's underlined
-  digit; WPM is always 1/detent. Fast spins accelerate naturally. The reader runs in a
-  background thread and keeps retrying, so the knob can be plugged in after launch;
-  if hidapi or the device is absent, k3panel is unaffected. Needs `hidapi`
-  (`pip install hidapi`); bundled in the packaged builds. New module `powermate.py`
-  plus a standalone `powermate_probe.py` to verify the device.
+  digit; WPM is always 1/detent. The reader runs in a background thread and keeps
+  retrying, so the knob can be plugged in after launch; if the backend or device is
+  absent, k3panel is unaffected.
+- **Cross-platform knob backends.** hidapi on Windows/macOS; **python-evdev on Linux**,
+  where the kernel's own `powermate` driver claims the device and exposes it as an
+  input-event device (REL_DIAL + BTN_0) that hidapi can't open. Linux needs
+  `pip install evdev` and read access to the event device (udev rule
+  `SUBSYSTEM=="input", ATTRS{idVendor}=="077d", TAG+="uaccess"`). New module
+  `powermate.py` plus a standalone `powermate_probe.py` to verify the device.
 
 ## [1.2] - 2026-12-19
 
