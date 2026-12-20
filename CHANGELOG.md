@@ -6,60 +6,49 @@ release candidates tested on the dev branch (1.1rc0). The running version is sho
 in the window title and on the Server tab, and is the single source in `k3panel.py`
 (`__version__`) that the build scripts read.
 
-## [1.4rc4] - Unreleased
+## [1.5rc4] - Unreleased
 
 Fixed
-- **Macro buttons / function keys occasionally not responding.** Short macros were sent
-  with the non-waiting `KY ` form, which the K3 **silently discards when its keyer
-  buffer is still busy** — so a macro pressed during an ongoing send (or two in quick
-  succession) could do nothing. All CW now goes out in the waiting `KYW` form, which the
-  radio queues instead of dropping, and bursts are serialized so two quick presses can't
-  interleave. Function keys now use an application-wide shortcut, so they fire whenever
-  any k3panel window is active rather than only when the CW window has focus.
+- **Keyer transmit: reverted to the plain `KY ` form.** 1.4rc4 switched CW keying to the
+  `KYW` (wait) form, which tells the K3 to hold back all host replies until the message
+  finishes — that suppressed the continuous `TQ` transmit-state polls (so the VFO only
+  flashed TX for a moment) and misbehaved on-air. Keying now uses the plain blank form
+  (`KY text;`), the one that reliably produced RBN spots. Long messages are still split
+  into ≤24-char pieces, but the buffer is now drained with a timed inter-piece wait
+  instead of the `W` flag, so nothing is dropped and replies aren't delayed. The
+  serialized-burst lock from 1.4rc4 is kept.
 
-## [1.4rc3] - Unreleased
-
-Added
-- **Function-key macros (F1–F12).** The Edit tab gains a **Key** column: pick a function
-  key for any macro and that key fires it from anywhere in the CW window. Each key maps
-  to one macro; the assignment persists and the mapped key shows on the button (e.g.
-  `F1·CQ`). Great for fast exchanges without reaching for the mouse.
+## [1.5rc3] - Unreleased
 
 Changed
-- **CW tab order:** the macro buttons are now at the top, with the three entry lines
-  (Call row, Name row, type-in box) below them.
+- **Serial increment is never automatic; action tags apply in a fixed order.** `<INCR>`,
+  `<DECR>`, `<LOG>` and `<CLRLOG>` transmit nothing and are now applied *after* the CW is
+  sent, in order: **LOG → INCR/DECR → CLRLOG**. So `<LOG>` always records the serial that
+  was just sent, and `<INCR>` advances it only for the next QSO — regardless of where the
+  tags sit in the macro. The serial changes only if you place `<INCR>`/`<DECR>` yourself,
+  so fixed-exchange contests (e.g. CQ WW) simply leave them out.
 
-## [1.4rc2] - Unreleased
-
-Added
-- **`<LOG>` macro tag.** Put `<LOG>` in any macro to log the QSO as part of sending it —
-  e.g. `TU <MYCALL> <LOG>` sends your sign-off and logs the contact in one keystroke, no
-  separate button press. It transmits nothing itself and logs after the rest of the macro
-  is sent (skipped if you're not connected).
+## [1.5rc2] - Unreleased
 
 Changed
-- **CW tab decluttered.** The tag/prosign reference line is removed from the CW tab (it
-  remains on the Edit tab, which now also lists `<LOG>`). The QSO fields and the type-in
-  box are regrouped: **Call row → Name row → text entry**, with the macro buttons below.
-  The **Log** button stays at the end of the Call row.
+- **`<CNTR>` sends cut-number serials.** The contest serial is sent as CW cut numbers
+  (0→T, 1→A, 9→N; 2–8 stay numeric). Single digits pad to three (`1`→`TTA`, `9`→`TTN`);
+  10 and up are sent at natural width (`10`→`AT`, `11`→`AA`, `20`→`2T`, `100`→`ATT`) so
+  the receiving station isn't thrown by leading zeros. The logged serial stays the plain
+  number.
 
-## [1.4rc1] - Unreleased
-
-Added
-- **N1MM+ / JTAlert compatibility (WSJT-X presence).** While UDP logging is enabled,
-  k3panel now periodically sends WSJT-X **Heartbeat** and **Status** messages so that
-  JTAlert and N1MM+ recognize it as a live instance and will accept the logged QSO —
-  previously those programs ignored a QSO from an instance they'd never "seen." This
-  also fixes the DXKeeper-via-JTAlert path. CQRLOG (which listens directly) worked
-  already.
-- **Direct logging to N3FJP.** A second, independent target in the Log… dialog sends
-  the QSO to N3FJP's own TCP API (`<CMD><ADDADIFRECORD>…`, default port 1100 — enable
-  the API in N3FJP under Settings → API). No JTAlert needed.
+## [1.5rc0] - Unreleased
 
 Changed
-- WSJT-X messages now use schema 3 (Qt_5_4), matching current WSJT-X.
+- **Contest exchange fields.** The sent-serial field is relabeled **CNT**; a new **NR**
+  field captures the other station's serial. Both are limited to 4 digits (max 9999).
+  **Tab from Call jumps straight to NR**, skipping the fixed RST fields and CNT, then
+  continues through Name/QTH/Comment. When NR is filled, the log records both serials
+  (ADIF STX/SRX).
+- **`<RST>` sends cut numbers.** `<RST>` now translates the RST for CW — 9→N, 0→T — so
+  `599` is sent as `5NN` (the logged value stays `599`).
 
-## [1.4rc0] - Unreleased
+## [1.4] - 2026-12-20
 
 Added
 - **QSO logging from the CW macro window.** A new **Log** button logs the current
@@ -72,6 +61,41 @@ Added
   127.0.0.1:2237), station id, and the ADIF file path (default ~/k3panel_log.adi);
   either destination can be turned off. New module `wsjtxlog.py` (standard library
   only). Verified against the WSJT-X wire format by byte-level round-trip.
+- **N1MM+ / JTAlert compatibility (WSJT-X presence).** While UDP logging is enabled,
+  k3panel now periodically sends WSJT-X **Heartbeat** and **Status** messages so that
+  JTAlert and N1MM+ recognize it as a live instance and will accept the logged QSO —
+  previously those programs ignored a QSO from an instance they'd never "seen." This
+  also fixes the DXKeeper-via-JTAlert path. CQRLOG (which listens directly) worked
+  already.
+- **Direct logging to N3FJP.** A second, independent target in the Log… dialog sends
+  the QSO to N3FJP's own TCP API (`<CMD><ADDADIFRECORD>…`, default port 1100 — enable
+  the API in N3FJP under Settings → API). No JTAlert needed.
+- **`<LOG>` macro tag.** Put `<LOG>` in any macro to log the QSO as part of sending it —
+  e.g. `TU <MYCALL> <LOG>` sends your sign-off and logs the contact in one keystroke, no
+  separate button press. It transmits nothing itself and logs after the rest of the macro
+  is sent (skipped if you're not connected).
+- **Function-key macros (F1–F12).** The Edit tab gains a **Key** column: pick a function
+  key for any macro and that key fires it from anywhere in the CW window. Each key maps
+  to one macro; the assignment persists and the mapped key shows on the button (e.g.
+  `F1·CQ`). Great for fast exchanges without reaching for the mouse.
+
+Changed
+- WSJT-X messages now use schema 3 (Qt_5_4), matching current WSJT-X.
+- **CW tab decluttered.** The tag/prosign reference line is removed from the CW tab (it
+  remains on the Edit tab, which now also lists `<LOG>`). The QSO fields and the type-in
+  box are regrouped: **Call row → Name row → text entry**, with the macro buttons below.
+  The **Log** button stays at the end of the Call row.
+- **CW tab order:** the macro buttons are now at the top, with the three entry lines
+  (Call row, Name row, type-in box) below them.
+
+Fixed
+- **Macro buttons / function keys occasionally not responding.** Short macros were sent
+  with the non-waiting `KY ` form, which the K3 **silently discards when its keyer
+  buffer is still busy** — so a macro pressed during an ongoing send (or two in quick
+  succession) could do nothing. All CW now goes out in the waiting `KYW` form, which the
+  radio queues instead of dropping, and bursts are serialized so two quick presses can't
+  interleave. Function keys now use an application-wide shortcut, so they fire whenever
+  any k3panel window is active rather than only when the CW window has focus.
 
 ## [1.3] - 2026-12-19
 

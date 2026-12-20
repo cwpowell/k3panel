@@ -57,7 +57,7 @@ from PyQt6.QtWidgets import (                                      # noqa: E402
 
 # Single source of truth for the app version. The window title shows it, the
 # Server tab shows it, and the build scripts read it from here (see build/).
-__version__ = '1.4'
+__version__ = '1.5'
 
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
@@ -529,25 +529,28 @@ class K3Radio(QObject):
     def send_cw(self, text, wpm=None):
         # Key CW text through the K3 keyer, per the KY command spec:
         #   SET format 'KY*[text];' where * is one blank (normal) or 'W' (wait).
-        # We always use the 'W' (wait) form, in <=24-char word-boundary pieces: 'W'
-        # makes the K3 finish the current piece before accepting the next, so it
-        # QUEUES instead of discarding. The old non-wait 'KY ' form for short text
-        # was silently dropped whenever the keyer buffer was still busy -- that is
-        # why a button or function key pressed during an ongoing send, or in quick
-        # succession, sometimes "did nothing". A per-radio lock serializes bursts so
-        # two quick presses can't interleave their CAT writes; it runs on a short
-        # daemon thread so a press never stalls the GUI, even on a slow remote link.
+        # We use the plain BLANK form ('KY text;'). The 'W' (wait) form tells the K3 to
+        # delay ALL following host replies until the message finishes -- which held back
+        # our continuous TQ transmit-state polls, so the VFO only flashed TX briefly and
+        # the keying path misbehaved. Plain 'KY ' is what reliably put us on the RBN.
+        # Messages are split on word boundaries into <=24-char pieces (the K3 buffer
+        # size); between pieces we wait for the piece just sent to (mostly) drain, so the
+        # buffer has room and nothing is dropped -- without needing the 'W' flag. A
+        # per-radio lock serializes bursts so two quick presses can't interleave their
+        # CAT writes; it all runs on a short daemon thread so a press never stalls the GUI.
         if not self.link:
             return
         text = (text or '').upper().strip()
         if not text:
             return
+        w = max(8, min(99, int(wpm))) if wpm else None
 
         def worker():
             with self._cw_tx_lock:
                 try:
-                    if wpm:
-                        self.send(f'KS{max(8, min(99, int(wpm))):03d};')
+                    if w:
+                        self.send(f'KS{w:03d};')
+                    speed = w or 25
                     rest = text
                     while rest:
                         if len(rest) <= 24:
@@ -557,7 +560,11 @@ class K3Radio(QObject):
                             if cut <= 0:
                                 cut = 24
                             piece, rest = rest[:cut], rest[cut:].lstrip()
-                        self.send(f'KYW{piece};')
+                        self.send(f'KY {piece};')
+                        if rest:
+                            # ~12 dit-units/char at this WPM; wait for most of the piece
+                            # to play so the 24-char buffer drains before the next one.
+                            time.sleep(len(piece) * 12.0 / speed * 0.9)
                 except Exception:
                     pass
         threading.Thread(target=worker, daemon=True).start()
@@ -3155,6 +3162,10 @@ class CWMacros(QWidget):
     TAGS = ('MYCALL', 'CALL', 'RST', 'CNTR', 'INCR', 'DECR', 'CLRLOG', 'LOG',
             'KN', 'AR', 'BT', 'AS', 'SK', 'VE')
     PROSIGNS = {'KN': '(', 'AR': '+', 'BT': '=', 'AS': '%', 'SK': '*', 'VE': '!'}
+    _CUT = str.maketrans({'9': 'N', '0': 'T'})     # CW "cut numbers" for RST (599 -> 5NN)
+    # Contest serial cut numbers: 0->T, 1->A, 9->N. Single digits pad to 3 (001->TTA);
+    # 10 and up are sent at natural width (10->AT) to avoid confusing the receiver.
+    _SERIAL_CUT = str.maketrans({'0': 'T', '1': 'A', '9': 'N'})
     # Every integer WPM — CW speed matching when answering a station is exacting.
     WPM_PRESETS = [str(w) for w in range(10, 51)]
     DEFAULTS = [
@@ -3289,9 +3300,13 @@ class CWMacros(QWidget):
         self.rst_entry = QLineEdit('599'); self.rst_entry.setFixedWidth(42); qso.addWidget(self.rst_entry)
         qso.addWidget(QLabel('R'))                 # RST received (for the log)
         self.rst_r_entry = QLineEdit('599'); self.rst_r_entry.setFixedWidth(42); qso.addWidget(self.rst_r_entry)
-        qso.addWidget(QLabel('Nr'))
-        self.nr_entry = QLineEdit(str(self.serial)); self.nr_entry.setFixedWidth(54); qso.addWidget(self.nr_entry)
+        qso.addWidget(QLabel('CNT'))               # serial we send (the counter)
+        self.nr_entry = QLineEdit(str(self.serial)); self.nr_entry.setFixedWidth(48)
+        self.nr_entry.setMaxLength(4); qso.addWidget(self.nr_entry)
         self.nr_entry.editingFinished.connect(self._on_nr_edited)
+        qso.addWidget(QLabel('NR'))                # serial the other station sent us
+        self.nr_rcvd_entry = QLineEdit(); self.nr_rcvd_entry.setFixedWidth(48)
+        self.nr_rcvd_entry.setMaxLength(4); qso.addWidget(self.nr_rcvd_entry)
         self.log_btn = QPushButton('Log'); self.log_btn.setFixedWidth(46)
         self.log_btn.setToolTip('Log this QSO: send it to your logging program over UDP '
                                 '(WSJT-X protocol) and append it to the local ADIF file. '
@@ -3317,6 +3332,18 @@ class CWMacros(QWidget):
         self.sent_lbl = QLabel(''); self.sent_lbl.setStyleSheet('color: gray;')
         self.sent_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         lay.addWidget(self.sent_lbl)
+
+        # Tab from Call jumps straight to the received serial (NR), skipping the
+        # fixed RST fields and our own counter; then on through the friendly fields.
+        # The skipped fields come last in the cycle (still reachable by Tab/click).
+        self.setTabOrder(self.call_entry, self.nr_rcvd_entry)
+        self.setTabOrder(self.nr_rcvd_entry, self.name_entry)
+        self.setTabOrder(self.name_entry, self.qth_entry)
+        self.setTabOrder(self.qth_entry, self.cmt_entry)
+        self.setTabOrder(self.cmt_entry, self.entry)
+        self.setTabOrder(self.entry, self.rst_entry)
+        self.setTabOrder(self.rst_entry, self.rst_r_entry)
+        self.setTabOrder(self.rst_r_entry, self.nr_entry)
 
         lay.addStretch(1)
         return w
@@ -3903,11 +3930,16 @@ class CWMacros(QWidget):
         md = self.panel.radio.params.get('MD', '3') if self.panel.radio else '3'
         mode = W.mode_for_md(md)
         band = W.band_for_hz(freq_hz)
+        nr_rcvd = self.nr_rcvd_entry.text().strip()
+        # Serial exchange: include sent (STX, our counter) and received (SRX) only
+        # when the other station's serial was entered -- i.e. an actual contest QSO.
+        stx = self.nr_entry.text().strip() if nr_rcvd else ''
         rec = W.adif_record([
             ('call', call), ('qso_date', dt.strftime('%Y%m%d')),
             ('time_on', dt.strftime('%H%M%S')), ('time_off', dt.strftime('%H%M%S')),
             ('band', band), ('freq', f'{freq_hz/1e6:.6f}' if freq_hz else ''),
             ('mode', mode), ('rst_sent', rst_s), ('rst_rcvd', rst_r),
+            ('stx', stx), ('srx', nr_rcvd),
             ('name', name), ('qth', qth), ('comment', cmt),
             ('station_callsign', mycall), ('operator', mycall)])
         errs = []
@@ -3943,13 +3975,14 @@ class CWMacros(QWidget):
             self.sent_lbl.setText('Logged with errors — ' + '; '.join(errs))
         else:
             self.sent_lbl.setText(f'Logged {call}  {mode} {band}'.rstrip())
-        for w in (self.call_entry, self.name_entry, self.qth_entry, self.cmt_entry):
+        for w in (self.call_entry, self.nr_rcvd_entry, self.name_entry,
+                  self.qth_entry, self.cmt_entry):
             w.clear()
         self.rst_entry.setText('599'); self.rst_r_entry.setText('599')
         self.call_entry.setFocus()
 
     def set_serial(self, n):
-        self.serial = max(1, min(99999, n))
+        self.serial = max(1, min(9999, n))        # 4-digit counter (CNT)
         self.s.setValue('cw_serial', self.serial); self.s.sync()
         self.nr_entry.setText(str(self.serial))
 
@@ -3987,16 +4020,20 @@ class CWMacros(QWidget):
             if name == 'CALL':
                 return self.call_entry.text().strip().upper()
             if name == 'RST':
-                return self.rst_entry.text().strip() or '599'
+                # Send CW cut numbers: 9->N, 0->T, so 599 -> 5NN (the log keeps 599).
+                return (self.rst_entry.text().strip() or '599').translate(self._CUT)
             if name == 'CNTR':
-                return str(self.serial)
+                # Contest serial as CW cut numbers (0->T, 1->A, 9->N). Single digits
+                # pad to 3 (1 -> TTA, 9 -> TTN); 10 and up are sent at natural width
+                # (10 -> AT, 20 -> 2T, 100 -> ATT). The logged serial keeps the digits.
+                n = self.serial
+                s = f'{n:03d}' if n < 10 else str(n)
+                return s.translate(self._SERIAL_CUT)
             if name in self.PROSIGNS:
                 return self.PROSIGNS[name]
-            if name in ('INCR', 'DECR'):
-                self.set_serial(self.serial + (1 if name == 'INCR' else -1))
-            elif name == 'CLRLOG':
-                self.call_entry.clear(); self.rst_entry.setText('599')
-            # 'LOG' expands to nothing here; _send() logs the QSO after transmitting.
+            # LOG / INCR / DECR / CLRLOG are action tags: they transmit nothing and are
+            # applied by _send() AFTER the CW goes out, in a fixed order, so their
+            # placement in the macro text doesn't change the result.
             return ''
         return re.sub(r'<([A-Za-z]+)>', tag, value)
 
@@ -4004,16 +4041,32 @@ class CWMacros(QWidget):
         self._send(self.macros[i][1])
 
     def _send(self, value):
-        do_log = re.search(r'<LOG>', value, re.I) is not None
+        # Detect action tags (none transmit anything). They are applied after the CW is
+        # sent, in a deliberate order: LOG first (so it records the serial that was just
+        # sent), THEN INCR/DECR (advance for the next QSO), THEN CLRLOG. Nothing here is
+        # automatic -- the serial only changes if you place <INCR>/<DECR> in the macro,
+        # so fixed-exchange contests (e.g. CQ WW) simply omit them.
+        def count(tag):
+            return len(re.findall(f'<{tag}>', value, re.I))
+        do_log = count('LOG') > 0
+        n_incr = count('INCR')
+        n_decr = count('DECR')
+        do_clr = count('CLRLOG') > 0
         text = self.expand(value).strip()
         if text:
             if not self.panel.radio.connected:
                 self.sent_lbl.setText('Not connected.')
-                return                             # don't log a QSO we couldn't send
+                return                             # don't act on a QSO we couldn't send
             self.panel.radio.send_cw(text, wpm=self.cur_wpm())
             self.sent_lbl.setText('TX: ' + text)
         if do_log:
-            self._log_qso()                        # e.g. "TU <MYCALL> <LOG>" logs after sending
+            self._log_qso()
+        for _ in range(n_incr):
+            self.set_serial(self.serial + 1)
+        for _ in range(n_decr):
+            self.set_serial(self.serial - 1)
+        if do_clr:
+            self.call_entry.clear(); self.rst_entry.setText('599')
 
     def _send_typed(self):
         t = self.entry.text().strip()
