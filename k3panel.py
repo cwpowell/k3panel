@@ -57,7 +57,7 @@ from PyQt6.QtWidgets import (                                      # noqa: E402
 
 # Single source of truth for the app version. The window title shows it, the
 # Server tab shows it, and the build scripts read it from here (see build/).
-__version__ = '1.7'
+__version__ = '1.8'
 
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
@@ -333,8 +333,17 @@ class FrequencyDisplay(QWidget):
 
     def _select(self, idx):
         self.sel = idx
+        # Match the Elecraft radios: underlining a digit zeroes every digit below it,
+        # so tuning by that step stays on round boundaries. Snap the frequency and
+        # tell the radio, but only when it actually changes.
+        place = self.place(idx)
+        snapped = self.hz - (self.hz % place)
+        changed = snapped != self.hz
+        self.hz = snapped
         self._refresh()
         self.setFocus()
+        if changed:
+            self.freqChanged.emit(self.hz)
 
     def set_hz(self, hz):                        # from the radio: no signal emitted
         try:
@@ -368,6 +377,28 @@ class FrequencyDisplay(QWidget):
             self._select(min(self.NDIG - 1, self.sel + 1))
         else:
             super().keyPressEvent(e)
+
+
+# Morse for channel-05 text keying (send_text_cw). Letters, digits, the prosign
+# characters the macros expand to (<AR>=+, <BT>==, <KN>=(, <AS>=%, <SK>=*, <VE>=!),
+# and a little punctuation. A prosign is just its letters run together, which is
+# exactly one dict entry here. Unknown characters are skipped.
+MORSE = {
+    'A': '.-', 'B': '-...', 'C': '-.-.', 'D': '-..', 'E': '.', 'F': '..-.',
+    'G': '--.', 'H': '....', 'I': '..', 'J': '.---', 'K': '-.-', 'L': '.-..',
+    'M': '--', 'N': '-.', 'O': '---', 'P': '.--.', 'Q': '--.-', 'R': '.-.',
+    'S': '...', 'T': '-', 'U': '..-', 'V': '...-', 'W': '.--', 'X': '-..-',
+    'Y': '-.--', 'Z': '--..', '0': '-----', '1': '.----', '2': '..---',
+    '3': '...--', '4': '....-', '5': '.....', '6': '-....', '7': '--...',
+    '8': '---..', '9': '----.',
+    '/': '-..-.', '?': '..--..', '.': '.-.-.-', ',': '--..--', '-': '-....-',
+    '+': '.-.-.',    # AR
+    '=': '-...-',    # BT
+    '(': '-.--.',    # KN
+    '%': '.-...',    # AS
+    '*': '...-.-',   # SK
+    '!': '...-.',    # VE
+}
 
 
 # ---- radio controller -------------------------------------------------------
@@ -405,6 +436,7 @@ class K3Radio(QObject):
         self._pending = []                       # list of (key, origin, monotonic_ts)
         self._send_lock = threading.Lock()
         self._cw_tx_lock = threading.Lock()      # serialize CW macro bursts
+        self._cw_text_abort = threading.Event()  # Stop interrupts channel-05 text keying
         self.on_client_reply = None              # callable(origin, reply_str)
 
     def _query_key(self, cmd):
@@ -527,17 +559,16 @@ class K3Radio(QObject):
             self.link.tune()
 
     def send_cw(self, text, wpm=None):
-        # Key CW text through the K3 keyer, per the KY command spec:
-        #   SET format 'KY*[text];' where * is one blank (normal) or 'W' (wait).
-        # We use the plain BLANK form ('KY text;'). The 'W' (wait) form tells the K3 to
-        # delay ALL following host replies until the message finishes -- which held back
-        # our continuous TQ transmit-state polls, so the VFO only flashed TX briefly and
-        # the keying path misbehaved. Plain 'KY ' is what reliably put us on the RBN.
-        # Messages are split on word boundaries into <=24-char pieces (the K3 buffer
-        # size); between pieces we wait for the piece just sent to (mostly) drain, so the
-        # buffer has room and nothing is dropped -- without needing the 'W' flag. A
-        # per-radio lock serializes bursts so two quick presses can't interleave their
-        # CAT writes; it all runs on a short daemon thread so a press never stalls the GUI.
+        # Key CW text through the K3 keyer with the plain BLANK form, 'KY text;'. (The
+        # 'W' wait form delays the K3's replies, which stalled our TQ polls and broke the
+        # TX indication, so we don't use it.) The K3 keyer buffer holds 24 chars and
+        # SILENTLY DISCARDS a 'KY ' sent while it's still full -- that was the "button
+        # pressed but nothing happened". So we serialize on a per-radio lock AND hold that
+        # lock for the time the message takes to play: a macro (or function key) pressed
+        # while another is still sounding waits and then keys into an EMPTY buffer instead
+        # of being dropped. Long text is split on word boundaries into <=24-char pieces,
+        # pacing each so the buffer drains. It runs on a daemon thread so the GUI never
+        # stalls; the Stop button sends 'KY @;' directly (not through this lock) to abort.
         if not self.link:
             return
         text = (text or '').upper().strip()
@@ -561,20 +592,101 @@ class K3Radio(QObject):
                                 cut = 24
                             piece, rest = rest[:cut], rest[cut:].lstrip()
                         self.send(f'KY {piece};')
-                        if rest:
-                            # ~12 dit-units/char at this WPM; wait for most of the piece
-                            # to play so the 24-char buffer drains before the next one.
-                            time.sleep(len(piece) * 12.0 / speed * 0.9)
+                        # ~12 dit-units/char at this WPM. Wait for this piece to (mostly)
+                        # play before releasing the lock or sending the next piece, so the
+                        # buffer is clear for whatever comes next -- the next queued macro,
+                        # or this message's next piece. This is what makes back-to-back and
+                        # during-send presses land instead of being dropped.
+                        time.sleep(max(0.05, len(piece) * 12.0 / speed * 0.92))
                 except Exception:
                     pass
         threading.Thread(target=worker, daemon=True).start()
+
+    def send_text_cw(self, text, wpm=None):
+        """Send macro text as real-time key edges over RemoteRig channel 05 -- the same
+        loss-tolerant path the paddle and Test Key use -- instead of the K3's KY command.
+        On a remote link a 'KY text;' is one (or a few) fire-and-forget UDP packets, so a
+        short macro that is a single packet silently vanishes if that packet is lost; an
+        edge stream degrades gracefully instead.
+
+        CRITICAL: each edge is delivered IN REAL TIME on a timing grid -- key down at the
+        element's start, key up after the element -- exactly like the Test Key and the
+        paddle. (An earlier version sent both edges at once, with the key-up stamped a
+        whole element into the future; that overran the radio-end jitter buffer so the
+        radio never keyed cleanly -- no RF, no sidetone. This is the fix.) Because the
+        radio keys normally, its own CW sidetone comes back over the link just as it does
+        for the paddle. PARIS timing (1.2/wpm per unit). Stop aborts it."""
+        if not self.link:
+            return
+        text = (text or '').upper().strip()
+        if not text:
+            return
+        w = max(8, min(99, int(wpm))) if wpm else 25
+        self._cw_text_abort.clear()
+
+        def wait_until(target):
+            # Precise wait: sleep most of it, then busy-spin the last ~1.5 ms so OS
+            # timer coalescing can't jitter an element's length (the cause of the
+            # occasional stutter/mangle). Same trick the iambic keyer uses.
+            while True:
+                dt = target - time.perf_counter()
+                if dt <= 0:
+                    return
+                time.sleep(dt - 0.0015 if dt > 0.003 else 0)
+
+        def worker():
+            with self._cw_tx_lock:
+                try:
+                    self.set_cw_wpm(w)               # make the packet's dit hint match
+                except Exception:
+                    pass
+                unit = 1.2 / w                       # one dit-unit, seconds (PARIS)
+                t = time.perf_counter() + 0.02       # grid origin, a hair ahead
+                try:
+                    for ch in text:
+                        if self._cw_text_abort.is_set() or not self.connected:
+                            break
+                        if ch == ' ':
+                            t += unit * 4            # +4 -> 7-unit word gap (3 already added)
+                            continue
+                        code = MORSE.get(ch)
+                        if not code:
+                            continue
+                        for el in code:
+                            if self._cw_text_abort.is_set():
+                                break
+                            dur = unit * (3 if el == '-' else 1)
+                            wait_until(t)             # key DOWN at the element's start
+                            self.cw_key(True, at=t)
+                            wait_until(t + dur)        # ...hold the element, then key UP
+                            self.cw_key(False, at=t + dur)
+                            t += dur + unit           # 1-unit intra-character gap
+                        t += unit * 2                 # make the inter-character gap 3 units
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        # Final key-up. The link commits it with trailing ups (its flush)
+                        # so the last element can't hang -- same path the paddle now uses.
+                        self.cw_key(False)
+                    except Exception:
+                        pass
+        threading.Thread(target=worker, daemon=True).start()
+
+    def stop_cw_text(self):
+        """Abort channel-05 text keying (the Stop button) and drop the key."""
+        self._cw_text_abort.set()
+        try:
+            self.cw_key(False)
+        except Exception:
+            pass
 
     def cw_key(self, down, at=None):
         """Forward a key edge to the radio over RemoteRig channel 05. `at` is the
         edge's intended perf_counter time, so the software keyer's element spacing
         survives send-side jitter (see RrcLink.cw_key). Used by the paddle/MIDI/
-        Vail keyer and the Test Key, as opposed to send_cw() which types text
-        through the K3's own KY keyer."""
+        Vail keyer, the Test Key, and send_text_cw(), as opposed to send_cw() which
+        types text through the K3's own KY keyer."""
         if self.link and self.connected:
             self.link.cw_key(down, at)
 
@@ -1508,12 +1620,19 @@ class K3Panel(QWidget):
         self.jitter_spin = QSpinBox(); self.jitter_spin.setRange(20, 400); self.jitter_spin.setSingleStep(20)
         self.jitter_spin.setSuffix(' ms'); self.jitter_spin.setValue(60)
         self.jitter_spin.valueChanged.connect(self._on_jitter)
-        self.lat_combo = QComboBox()
-        self.lat_combo.addItem('Default', None); self.lat_combo.addItem('Low', 'low'); self.lat_combo.addItem('High', 'high')
+        # Output latency is a free spinbox (ms), not a Low/High preset, so it can be
+        # set larger than the jitter buffer -- a deeper output buffer rides out GUI
+        # stalls and network bursts without crackle. Like the RRC, give it room above
+        # the jitter setting.
+        self.lat_spin = QSpinBox(); self.lat_spin.setRange(40, 600); self.lat_spin.setSingleStep(20)
+        self.lat_spin.setSuffix(' ms'); self.lat_spin.setValue(180)
         bg.addWidget(QLabel('Jitter buffer'), 0, 0); bg.addWidget(self.jitter_spin, 0, 1)
-        bg.addWidget(QLabel('Output latency'), 1, 0); bg.addWidget(self.lat_combo, 1, 1)
-        lnote = QLabel('Jitter buffer applies live; latency applies on Apply / reconnect. '
-                       'Lower = less delay but less tolerance for network jitter.')
+        bg.addWidget(QLabel('Output latency'), 1, 0); bg.addWidget(self.lat_spin, 1, 1)
+        lnote = QLabel('Jitter buffer applies live; output latency applies on Apply / '
+                       'reconnect. A larger output latency (even above the jitter buffer) '
+                       'cures crackle/underruns at the cost of more delay. Note: crackle '
+                       'is underruns; distortion on strong signals is clipping — lower the '
+                       'AF level for that, not the latency.')
         lnote.setStyleSheet('color: gray;'); lnote.setWordWrap(True)
         bg.addWidget(lnote, 2, 0, 1, 2)
         lay.addWidget(buf)
@@ -1870,7 +1989,10 @@ class K3Panel(QWidget):
         self.vol.setValue(int(s.value('volume', 100)))
         self.mute_btn.setChecked(s.value('muted', 'false') in (True, 'true'))
         self.jitter_spin.setValue(int(s.value('jitter_ms', 60)))
-        self._restore_combo(self.lat_combo, s.value('latency', None))
+        try:
+            self.lat_spin.setValue(int(s.value('latency_ms', 180)))
+        except (ValueError, TypeError):
+            self.lat_spin.setValue(180)
         self._restore_combo(self.meter_src, s.value('meter_src', 'auto'))
         # bridge
         self.npty_spin.setValue(int(s.value('bridge_ptys', 2)))
@@ -1947,7 +2069,7 @@ class K3Panel(QWidget):
         s.setValue('volume', self.vol.value())
         s.setValue('muted', self.mute_btn.isChecked())
         s.setValue('jitter_ms', self.jitter_spin.value())
-        s.setValue('latency', self.lat_combo.currentData() or '')
+        s.setValue('latency_ms', self.lat_spin.value())
         s.setValue('bridge_ptys', self.npty_spin.value())
         s.setValue('bridge_tcp', self.tcp_btn.isChecked())
         s.setValue('bridge_port', self.tcp_port.value())
@@ -2715,9 +2837,7 @@ class K3Panel(QWidget):
         # are the per-change 'tick' heard during meter movement: the arrived stream
         # is clean, but the callback was momentarily late and PortAudio ran dry.
         # 'high' maps here too; only an explicit 'Low' keeps a small (ticky) buffer.
-        lat = self.lat_combo.currentData()
-        if lat in (None, 'high'):
-            lat = 0.18
+        lat = self.lat_spin.value() / 1000.0       # output latency, seconds
         frames = max(1, self.jitter_spin.value() // 20)
         kw = dict(mic=True, buffer_frames=frames, in_device=indev, out_device=outdev,
                   log=lambda m: self.status.setText(str(m)))
@@ -3560,6 +3680,24 @@ class CWMacros(QWidget):
         kgl.addWidget(self.key_delay, r, 1)
 
         r += 1
+        kgl.addWidget(QLabel('Macro keying'), r, 0)
+        self.macro_keying = QComboBox()
+        self.macro_keying.addItem('Direct (channel 05)', 'direct')
+        self.macro_keying.addItem('Radio keyer (KY)', 'ky')
+        self.macro_keying.setToolTip(
+            'How macro buttons / function keys send CW. Direct keys real edges over '
+            'RemoteRig channel 05 (same path as the paddle and Test Key) -- loss-'
+            'tolerant and reliable on a remote link. Radio keyer uses the K3\'s KY '
+            'command, which can drop a short macro if its one UDP packet is lost.')
+        mk = self.s.value('macro_keying', 'direct')
+        i = self.macro_keying.findData(mk if mk in ('direct', 'ky') else 'direct')
+        self.macro_keying.setCurrentIndex(max(0, i))
+        self.macro_keying.activated.connect(
+            lambda _=0: (self.s.setValue('macro_keying', self.macro_keying.currentData()),
+                         self.s.sync()))
+        kgl.addWidget(self.macro_keying, r, 1, 1, 2)
+
+        r += 1
         self.testkey_btn = QPushButton('Test Key')
         self.testkey_btn.setToolTip('Sends PARIS as real-time key edges over RemoteRig '
                                     'channel 05, to verify remote keying. The K3 must be '
@@ -4121,7 +4259,10 @@ class CWMacros(QWidget):
             if not self.panel.radio.connected:
                 self.sent_lbl.setText('Not connected.')
                 return                             # don't act on a QSO we couldn't send
-            self.panel.radio.send_cw(text, wpm=self.cur_wpm())
+            if self._macro_keying() == 'ky':
+                self.panel.radio.send_cw(text, wpm=self.cur_wpm())
+            else:
+                self.panel.radio.send_text_cw(text, wpm=self.cur_wpm())
             self.sent_lbl.setText('TX: ' + text)
         if do_log:
             self._log_qso()
@@ -4137,9 +4278,16 @@ class CWMacros(QWidget):
         if t:
             self._send(t); self.entry.clear()
 
+    def _macro_keying(self):
+        combo = getattr(self, 'macro_keying', None)
+        return combo.currentData() if combo is not None else 'direct'
+
     def _stop(self):
         if self.panel.radio.connected:
-            self.panel.radio.send('KY @;')        # '@' ends the CW message (K3/K4)
+            if self._macro_keying() == 'ky':
+                self.panel.radio.send('KY @;')    # '@' ends the KY message (K3/K4)
+            else:
+                self.panel.radio.stop_cw_text()   # abort channel-05 text keying
         self.sent_lbl.setText('Stopped.')
 
     # ---------- inline macro editor (Edit tab; no modal dialogs) ----------

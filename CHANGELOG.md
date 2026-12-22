@@ -6,7 +6,70 @@ release candidates tested on the dev branch (1.1rc0). The running version is sho
 in the window title and on the Server tab, and is the single source in `k3panel.py`
 (`__version__`) that the build scripts read.
 
-## [1.7rc0] - Unreleased
+## [1.8rc4] - Unreleased
+
+Fixed
+- **Elongated final element on EVERY keyer (paddle, Vail, HaliKey, macros).** The fix is
+  now in the link layer, where it belongs: after any key-up, rrclink sends a couple of
+  trailing key-ups so the radio-end box commits that up and releases the key, instead of
+  holding the last key-down until its ~2 s stuck-key timeout (the long dah at the end of
+  "X" in 5H3DX, heard on the paddle too). A key-down cancels the pending flush, so normal
+  keying is unaffected. The macro-specific flush from rc3 is removed in favor of this
+  shared one.
+
+## [1.8rc3] - Unreleased
+
+Fixed
+- **Direct-keyed macros: elongated final element and occasional stutter.** The RRC
+  reproduces each edge's length from the next edge's arrival, so the final key-up of a
+  macro had nothing after it and the last key-down hung until the box's safety timeout
+  (e.g. the long dah at the end of "X" in 5H3DX). Macro keying now sends a few trailing
+  key-ups to commit that final up so the key releases immediately. The per-edge wait is
+  also now a precise sleep (busy-spin tail) and the speed hint is set before keying, to
+  cut the occasional jitter-induced stutter/mangle.
+
+## [1.8rc2] - Unreleased
+
+Fixed
+- **Direct (channel 05) macro keying now actually keys the radio (and its sidetone).**
+  The first cut sent both edges of each element at once with the key-up stamped an
+  element into the future, which overran the radio-end jitter buffer — so the radio
+  never keyed cleanly and no RF or sidetone came back. Edges are now delivered in real
+  time on a timing grid (key down, hold the element, key up), exactly like the Test Key
+  and paddle, so the radio keys normally and its own CW sidetone echoes back as usual.
+
+## [1.8rc1] - Unreleased
+
+Changed
+- **Macros can key over channel 05 (the paddle's path) for reliability.** On a remote
+  link the K3's `KY` command is fire-and-forget UDP, so a short macro that is a single
+  packet silently vanishes if that packet is lost — which is why CQ (long, several
+  packets) worked while a short TU often didn't. A new **Macro keying** selector (CW
+  settings) defaults to **Direct (channel 05)**, sending macros as real key edges like
+  the paddle and Test Key — loss-tolerant, with even PARIS timing. **Radio keyer (KY)**
+  keeps the old behavior. Stop aborts either path.
+
+## [1.8rc0] - Unreleased
+
+Changed
+- **Output latency is now an adjustable spinbox (40–600 ms)** instead of a Low/High
+  preset, so it can be set larger than the jitter buffer. A deeper output buffer rides
+  out GUI stalls and network bursts without crackle, at the cost of more delay. (Note:
+  crackle is underruns, which latency fixes; distortion on strong signals is clipping,
+  which it does not — lower the AF level for that.)
+- **VFO digit select zeroes the lower digits.** Underlining a digit on the frequency
+  readout now zeroes every digit below it and retunes to that round value, matching how
+  the Elecraft radios behave (select the kHz digit → sub-kHz digits go to 000).
+
+Fixed
+- **CW macro buttons / function keys far more reliable.** The K3 keyer buffer silently
+  discards a `KY` sent while it is still full, which is why a macro or function key
+  pressed while another was still sounding sometimes did nothing. Keying now holds its
+  serialization lock for the time the message takes to play, so a press made during a
+  send waits and then keys into an empty buffer instead of being dropped. (Stop still
+  aborts instantly.)
+
+## [1.7] - 2026-12-22
 
 Added
 - **Pip-installable wheel.** A new `pyproject.toml` builds a pure-Python

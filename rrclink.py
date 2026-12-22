@@ -260,6 +260,12 @@ class RrcLink:
         self._cw_down_start = 0.0
         self._cw_last_tx = 0.0
         self._cw_hold_max = 30.0     # safety: stop refreshing a key held this long
+        # Flush for a trailing key-UP: the box reproduces an edge's length from the
+        # arrival of the NEXT edge, so a lone final up leaves the last key-down hanging
+        # until the ~2 s stuck-key timeout (an "elongated last element" on ANY keyer).
+        # After an up we send a couple of trailing ups to commit it; a down cancels them.
+        self._cw_flush_n = 0
+        self._cw_flush_at = 0.0
         self.codec = 'L16'   # audio codec to match the RRC box (see CODECS)
         self._rtp_logged = 0 # how many mismatched RTP formats we've warned about
         self._rx_confirmed = False   # logged the first good audio packet yet?
@@ -520,6 +526,20 @@ class RrcLink:
         `at` is accepted for API compatibility (the LOCAL sidetone uses it for even
         monitor timing) but is NOT used for the wire timestamp.
         """
+        self._tx_cw_edge(down)
+        # Flush bookkeeping (see _cw_flush_n in __init__ and _loop): a real key-UP
+        # arms a couple of trailing ups so the final element of a message can't hang;
+        # a key-DOWN cancels any pending flush. The trailing ups are sent via
+        # _tx_cw_edge() directly, so they don't re-arm this and can't recurse.
+        if down:
+            self._cw_flush_n = 0
+        else:
+            self._cw_flush_n = 2
+            self._cw_flush_at = time.monotonic() + 0.08
+
+    def _tx_cw_edge(self, down):
+        """Send one raw channel-05 keying edge in the 18-byte RRC wire format, with no
+        flush bookkeeping (so the flush can call it without re-arming itself)."""
         self.cw_seq = (self.cw_seq + 1) & 0xffff
         ms = int((time.perf_counter() - self.t0_perf) * 1000) & 0xffffffff
         wpm = max(5, min(99, int(self.cw_wpm)))
@@ -763,6 +783,14 @@ class RrcLink:
                             and (now - self._cw_down_start) < self._cw_hold_max
                             and (now - self._cw_last_tx) >= 0.8):
                         self.cw_key(True)
+                    # Commit a trailing key-up: send the armed trailing ups once the key
+                    # has been up briefly, so the last element releases now instead of
+                    # hanging to the box's timeout. A new key-down clears _cw_flush_n.
+                    elif (self._cw_flush_n > 0 and not self._cw_is_down
+                            and now >= self._cw_flush_at):
+                        self._tx_cw_edge(False)
+                        self._cw_flush_n -= 1
+                        self._cw_flush_at = now + 0.08
                     if now >= next_keepalive:
                         next_keepalive = now + 30
                         self._sip_send(b'\r\n\r\n')
