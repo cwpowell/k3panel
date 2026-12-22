@@ -6,7 +6,22 @@ release candidates tested on the dev branch (1.1rc0). The running version is sho
 in the window title and on the Server tab, and is the single source in `k3panel.py`
 (`__version__`) that the build scripts read.
 
-## [1.6rc0] - Unreleased
+## [1.7rc0] - Unreleased
+
+Added
+- **Pip-installable wheel.** A new `pyproject.toml` builds a pure-Python
+  `k3panel-<ver>-py3-none-any.whl` with a `k3panel` launcher entry point. Because it
+  carries no compiled code, it has no glibc dependency and installs on any distro —
+  the native deps come from PyPI as manylinux wheels. CI now publishes the wheel on
+  each release alongside the binaries (`pip install k3panel-*.whl`).
+
+Changed
+- **Linux binary built on older glibc.** The PyInstaller Linux job now runs on
+  ubuntu-22.04 (glibc 2.35) instead of ubuntu-latest, so the bundled binary runs on
+  Linux Mint 22.x and other current distros. (A binary built on too-new a glibc fails
+  with `GLIBC_2.xx not found`, since glibc is backward- but not forward-compatible.)
+
+## [1.6] - 2026-12-22
 
 Added
 - **Contour ShuttleXpress support.** The Knob feature now also drives a ShuttleXpress

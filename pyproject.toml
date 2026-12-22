@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "k3panel"
+dynamic = ["version"]
+description = "Cross-platform control panel for an Elecraft K3 over a RemoteRig RRC-1258 link"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+authors = [{ name = "NK8O" }]
+keywords = ["ham radio", "amateur radio", "elecraft", "k3", "remoterig", "cw"]
+dependencies = [
+    "PyQt6>=6.5",
+    "numpy>=1.24",
+    "sounddevice>=0.4.6",
+    "python-rtmidi>=1.5",
+    "pyserial>=3.5",
+    "hidapi>=0.14",
+    "evdev>=1.6; sys_platform == 'linux'",
+]
+
+# A windowed launcher: on Windows this makes a no-console entry point, and on
+# Linux/macOS a normal `k3panel` command. Pip-installing the wheel puts `k3panel`
+# on PATH.
+[project.gui-scripts]
+k3panel = "k3panel:main"
+
+[project.urls]
+Homepage = "https://github.com/cwpowell/k3panel"
+
+# Flat top-level modules (not a package). These are exactly what k3panel.py
+# imports; the *_probe.py helpers are standalone scripts and are left out.
+[tool.setuptools]
+py-modules = ["k3panel", "rrclink", "catbridge", "vailkeyer", "powermate", "shuttle", "wsjtxlog"]
+
+# Read the single source of truth for the version (k3panel.__version__), parsed
+# statically so building the wheel does not need PyQt6 etc. installed.
+[tool.setuptools.dynamic]
+version = { attr = "k3panel.__version__" }
