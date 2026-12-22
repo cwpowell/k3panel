@@ -57,7 +57,7 @@ from PyQt6.QtWidgets import (                                      # noqa: E402
 
 # Single source of truth for the app version. The window title shows it, the
 # Server tab shows it, and the build scripts read it from here (see build/).
-__version__ = '1.5'
+__version__ = '1.6'
 
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
@@ -735,9 +735,13 @@ class K3Panel(QWidget):
         self._rit_step = 10                        # Hz per +/- click or wheel notch
         self._presence_timer = None                # WSJT-X Heartbeat/Status emitter
         self.powermate = None                      # Griffin PowerMate knob (lazy)
+        self.shuttle_knob = None                   # Contour ShuttleXpress (lazy)
         self._knob_fine = False                    # True while the knob button is held
         self._knob_turned = False                  # rotation seen during a button hold
         self._knob_press_t = 0.0
+        self._knob_stat = {}                       # per-device status for the label
+        self._shuttle_timer = None                 # drives variable-speed ring tuning
+        self._shuttle_rate = 0
         self._connect_btns = []
         self._vox_keyed = False                    # True while VOX is holding the radio keyed
         self._vox_deadline = 0.0                   # hang timer
@@ -1080,9 +1084,11 @@ class K3Panel(QWidget):
 
         # ---- PowerMate knob ----
         self.knob_enable = QCheckBox('Knob')
-        self.knob_enable.setToolTip('Use a Griffin PowerMate USB knob to tune, adjust RIT, or '
-                                    'change CW speed. Tap the knob to switch function; '
-                                    'press-and-turn for fine (1 Hz / 1 WPM) steps.')
+        self.knob_enable.setToolTip('Use a USB knob (Griffin PowerMate or Contour ShuttleXpress) '
+                                    'to tune, adjust RIT, or change CW speed. PowerMate: tap to '
+                                    'switch function, press-and-turn for fine steps. ShuttleXpress: '
+                                    'jog wheel tunes, the spring ring sweeps at variable speed, and '
+                                    'the leftmost button switches function.')
         self.knob_enable.toggled.connect(self._on_knob_enable)
         self.knob_func = QComboBox(); self.knob_func.setFixedWidth(68)
         self.knob_func.addItem('Tune', 'tune'); self.knob_func.addItem('RIT', 'rit')
@@ -2459,36 +2465,90 @@ class K3Panel(QWidget):
     def _on_knob_enable(self, on):
         self.settings.setValue('knob_enable', 'true' if on else 'false'); self.settings.sync()
         if on:
+            # PowerMate (one knob + button)
             if self.powermate is None:
                 try:
                     from powermate import PowerMate
+                    self.powermate = PowerMate()
+                    self.powermate.rotated.connect(self._knob_rotated)
+                    self.powermate.pressed.connect(self._knob_pressed)
+                    self.powermate.status.connect(
+                        lambda s: self._knob_status_update('PowerMate', s))
                 except Exception as e:
-                    self.knob_status.setText('unavailable')
-                    self.status.setText(f'Knob: {e}')
-                    return
-                self.powermate = PowerMate()
-                self.powermate.rotated.connect(self._knob_rotated)
-                self.powermate.pressed.connect(self._knob_pressed)
-                self.powermate.status.connect(self._knob_status_update)
-            if not self.powermate.available():
+                    self.status.setText(f'PowerMate: {e}')
+            # ShuttleXpress (jog + shuttle ring + 5 buttons)
+            if self.shuttle_knob is None:
+                try:
+                    from shuttle import ShuttleXpress
+                    self.shuttle_knob = ShuttleXpress()
+                    self.shuttle_knob.jog.connect(self._knob_rotated)
+                    self.shuttle_knob.shuttle.connect(self._shuttle_pos)
+                    self.shuttle_knob.button.connect(self._shuttle_button)
+                    self.shuttle_knob.status.connect(
+                        lambda s: self._knob_status_update('ShuttleXpress', s))
+                except Exception as e:
+                    self.status.setText(f'ShuttleXpress: {e}')
+            started = False
+            for dev in (self.powermate, self.shuttle_knob):
+                if dev is not None and dev.available():
+                    dev.start(); started = True
+            if not started:
                 import sys as _sys
                 pkg = 'evdev' if _sys.platform.startswith('linux') else 'hidapi'
                 self.knob_status.setText(f'no {pkg}')
                 self.status.setText(f'Knob needs {pkg}: pip install {pkg}')
-                return
-            self.powermate.start()
         else:
-            if self.powermate is not None:
-                self.powermate.stop()
+            for dev in (self.powermate, self.shuttle_knob):
+                if dev is not None:
+                    dev.stop()
+            if self._shuttle_timer is not None:
+                self._shuttle_timer.stop(); self._shuttle_timer = None
+            self._knob_stat.clear()
             self.knob_status.setText('off')
 
-    def _knob_status_update(self, s):
+    def _knob_status_update(self, dev, s):
+        # Several knobs may be enabled at once; show the one that is connected.
         import sys as _sys
         nopkg = 'no evdev' if _sys.platform.startswith('linux') else 'no hidapi'
-        self.knob_status.setText({'connected': 'connected',
-                                  'waiting': 'waiting…',
-                                  'no access': 'no access',
-                                  'unavailable': nopkg}.get(s, s))
+        self._knob_stat[dev] = s
+        vals = self._knob_stat.values()
+        for d, st in self._knob_stat.items():
+            if st == 'connected':
+                self.knob_status.setText(d); return
+        if 'no access' in vals:
+            self.knob_status.setText('no access')
+        elif vals and all(v == 'unavailable' for v in vals):
+            self.knob_status.setText(nopkg)
+        else:
+            self.knob_status.setText('waiting…')
+
+    def _shuttle_pos(self, pos):
+        # The spring-loaded ring sets a tuning RATE: hold it off-center to sweep the
+        # VFO, faster the further it's pushed; it springs back to 0 to stop.
+        self._shuttle_rate = int(pos)
+        if self._shuttle_rate != 0 and self._shuttle_timer is None:
+            self._shuttle_timer = QTimer(self)
+            self._shuttle_timer.timeout.connect(self._shuttle_tick)
+            self._shuttle_timer.start(100)
+        elif self._shuttle_rate == 0 and self._shuttle_timer is not None:
+            self._shuttle_timer.stop(); self._shuttle_timer = None
+
+    def _shuttle_tick(self):
+        pos = self._shuttle_rate
+        if not pos or not self.radio.connected:
+            return
+        step = self.knob_step.currentData() or 10
+        self._tune_by((1 if pos > 0 else -1) * abs(pos) * step)   # Hz per 100 ms tick
+
+    def _shuttle_button(self, idx, down):
+        if not down:
+            return
+        if idx == 0:                               # leftmost button cycles the function
+            i = (self.knob_func.currentIndex() + 1) % self.knob_func.count()
+            self.knob_func.setCurrentIndex(i); self._on_knob_func()
+        else:
+            # Unassigned for now -- shown so you can learn the numbering when testing.
+            self.status.setText(f'Knob button {idx + 1} (unassigned)')
 
     def _on_knob_func(self, _=0):
         self.settings.setValue('knob_func', self.knob_func.currentData()); self.settings.sync()
@@ -3131,8 +3191,12 @@ class K3Panel(QWidget):
             self.spot.stop(); self.spot = None
         if self._presence_timer is not None:
             self._presence_timer.stop(); self._presence_timer = None
+        if self._shuttle_timer is not None:
+            self._shuttle_timer.stop(); self._shuttle_timer = None
         if self.powermate is not None:
             self.powermate.stop()
+        if self.shuttle_knob is not None:
+            self.shuttle_knob.stop()
         if self.keyer is not None:
             self.keyer.close()
         self.stop_software_keyer()                  # stop iambic keyer + local sidetone

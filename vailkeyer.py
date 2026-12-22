@@ -21,6 +21,7 @@ sidetone; k3panel just forwards and mutes the K3's (laggy) remote monitor.
 
 MIDI-out configuration of the Vail adapter mirrors W7DA's K4Companion:
   set MIDI mode, keyer mode, speed, pitch, paddle swap, and (Vail Audio) sidetone.
+  Pitch: Vail Audio adapter = CC8 in tens of Hz (exact); other Vail = CC2 MIDI note.
 
 rtmidi (python-rtmidi) is imported lazily; if it is not installed, HAVE_MIDI is
 False and list_input_ports() returns [] so the app still runs.
@@ -304,7 +305,12 @@ class MidiKeyer:
     def send_pitch(self):
         hz = max(100, min(2000, int(self.pitch_hz)))
         if self.is_vail_audio:
-            self._send([0xB0, 65, max(0, min(127, hz // 10))])
+            # A Vail Audio adapter takes its sidetone pitch on CC8, in tens of Hz
+            # (W7DA K4Companion 2.5). This is exact -- 600 Hz plays as 600 Hz.
+            # (It was CC65 here, which the adapter ignores, so it sat at its stock
+            # pitch.) Other Vail adapters take a MIDI note on CC2 below, which
+            # rounds to the nearest semitone: 600 Hz -> note 74 = 587 Hz.
+            self._send([0xB0, 8, max(0, min(127, hz // 10))])
         else:
             note = round(69 + 12 * math.log2(hz / 440.0))
             self._send([0xB0, 2, max(0, min(127, note))])

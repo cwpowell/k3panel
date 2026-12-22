@@ -6,7 +6,40 @@ release candidates tested on the dev branch (1.1rc0). The running version is sho
 in the window title and on the Server tab, and is the single source in `k3panel.py`
 (`__version__`) that the build scripts read.
 
-## [1.5rc4] - Unreleased
+## [1.6rc0] - Unreleased
+
+Added
+- **Contour ShuttleXpress support.** The Knob feature now also drives a ShuttleXpress
+  (Contour vendor HID, read via hidapi on all platforms — no evdev grab needed). The
+  **jog wheel** tunes / adjusts RIT / changes WPM like the PowerMate (using the Step
+  setting); the **spring-loaded shuttle ring** sweeps the VFO at variable speed (faster
+  the further it's pushed, springs back to stop); the **leftmost button** cycles the
+  function. Enable it with the same **Knob** checkbox — PowerMate and ShuttleXpress are
+  both detected, whichever is plugged in. New `shuttle.py` module and a `shuttle_probe.py`
+  to verify the device. (Byte decode and button numbering are from the published driver
+  docs and should be confirmed with the probe on first use.)
+
+## [1.5] - 2026-12-20
+
+Changed
+- **Contest exchange fields.** The sent-serial field is relabeled **CNT**; a new **NR**
+  field captures the other station's serial. Both are limited to 4 digits (max 9999).
+  **Tab from Call jumps straight to NR**, skipping the fixed RST fields and CNT, then
+  continues through Name/QTH/Comment. When NR is filled, the log records both serials
+  (ADIF STX/SRX).
+- **`<RST>` sends cut numbers.** `<RST>` now translates the RST for CW — 9→N, 0→T — so
+  `599` is sent as `5NN` (the logged value stays `599`).
+- **`<CNTR>` sends cut-number serials.** The contest serial is sent as CW cut numbers
+  (0→T, 1→A, 9→N; 2–8 stay numeric). Single digits pad to three (`1`→`TTA`, `9`→`TTN`);
+  10 and up are sent at natural width (`10`→`AT`, `11`→`AA`, `20`→`2T`, `100`→`ATT`) so
+  the receiving station isn't thrown by leading zeros. The logged serial stays the plain
+  number.
+- **Serial increment is never automatic; action tags apply in a fixed order.** `<INCR>`,
+  `<DECR>`, `<LOG>` and `<CLRLOG>` transmit nothing and are now applied *after* the CW is
+  sent, in order: **LOG → INCR/DECR → CLRLOG**. So `<LOG>` always records the serial that
+  was just sent, and `<INCR>` advances it only for the next QSO — regardless of where the
+  tags sit in the macro. The serial changes only if you place `<INCR>`/`<DECR>` yourself,
+  so fixed-exchange contests (e.g. CQ WW) simply leave them out.
 
 Fixed
 - **Keyer transmit: reverted to the plain `KY ` form.** 1.4rc4 switched CW keying to the
@@ -17,36 +50,6 @@ Fixed
   into ≤24-char pieces, but the buffer is now drained with a timed inter-piece wait
   instead of the `W` flag, so nothing is dropped and replies aren't delayed. The
   serialized-burst lock from 1.4rc4 is kept.
-
-## [1.5rc3] - Unreleased
-
-Changed
-- **Serial increment is never automatic; action tags apply in a fixed order.** `<INCR>`,
-  `<DECR>`, `<LOG>` and `<CLRLOG>` transmit nothing and are now applied *after* the CW is
-  sent, in order: **LOG → INCR/DECR → CLRLOG**. So `<LOG>` always records the serial that
-  was just sent, and `<INCR>` advances it only for the next QSO — regardless of where the
-  tags sit in the macro. The serial changes only if you place `<INCR>`/`<DECR>` yourself,
-  so fixed-exchange contests (e.g. CQ WW) simply leave them out.
-
-## [1.5rc2] - Unreleased
-
-Changed
-- **`<CNTR>` sends cut-number serials.** The contest serial is sent as CW cut numbers
-  (0→T, 1→A, 9→N; 2–8 stay numeric). Single digits pad to three (`1`→`TTA`, `9`→`TTN`);
-  10 and up are sent at natural width (`10`→`AT`, `11`→`AA`, `20`→`2T`, `100`→`ATT`) so
-  the receiving station isn't thrown by leading zeros. The logged serial stays the plain
-  number.
-
-## [1.5rc0] - Unreleased
-
-Changed
-- **Contest exchange fields.** The sent-serial field is relabeled **CNT**; a new **NR**
-  field captures the other station's serial. Both are limited to 4 digits (max 9999).
-  **Tab from Call jumps straight to NR**, skipping the fixed RST fields and CNT, then
-  continues through Name/QTH/Comment. When NR is filled, the log records both serials
-  (ADIF STX/SRX).
-- **`<RST>` sends cut numbers.** `<RST>` now translates the RST for CW — 9→N, 0→T — so
-  `599` is sent as `5NN` (the logged value stays `599`).
 
 ## [1.4] - 2026-12-20
 
