@@ -6,6 +6,34 @@ release candidates tested on the dev branch (1.1rc0). The running version is sho
 in the window title and on the Server tab, and is the single source in `k3panel.py`
 (`__version__`) that the build scripts read.
 
+## [1.8.2] - 2026-12-23
+
+Fixed
+- **Linux one-file binary could still segfault on newer distros (e.g. Mint 22.3).**
+  Separate from the 1.8.1 accessibility fix: the PyInstaller binary bundles its own
+  older GLib, and loading the host's system GIO/gvfs modules into it crashed with an
+  undefined `g_task_set_static_name`. The frozen build now points `GIO_MODULE_DIR` at
+  an empty dir so those system modules are skipped; running from source is unaffected
+  (it uses the matched system GLib). Running from source remains the most robust option
+  on Linux — see the README.
+
+Added
+- **Knobs tab.** USB-knob setup moved off the Radio tab into its own tab, with the
+  Griffin PowerMate and Contour ShuttleXpress enabled and configured separately.
+  Each of the ShuttleXpress's five buttons has a drop-down (VFO A, VFO B, CW speed,
+  RIT, XIT, bandwidth, radio volume); pressing a button selects what the jog wheel
+  and spring ring then adjust.
+
+Changed
+- **RST fields follow the mode.** The CW window's RST sent/received default to 599 in
+  CW/data and 59 in phone (SSB/AM/FM), updating when the mode changes (a hand-typed
+  report is left alone). The macros are handy for logging phone QSOs too.
+- **Band change refreshes the display reliably.** After a band/mode change the VFOs
+  are re-queried twice (and BN read back) so a dropped reply on the remote link no
+  longer leaves the frequency/band readout showing the previous band.
+- **release.sh date-stamps the CHANGELOG** heading ("… - Unreleased" → the release date)
+  so released versions self-date.
+
 ## [1.8.1] - Unreleased
 
 Fixed

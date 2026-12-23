@@ -57,7 +57,7 @@ from PyQt6.QtWidgets import (                                      # noqa: E402
 
 # Single source of truth for the app version. The window title shows it, the
 # Server tab shows it, and the build scripts read it from here (see build/).
-__version__ = '1.8.1'
+__version__ = '1.8.2'
 
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
@@ -66,6 +66,9 @@ MODES = [('LSB', 1), ('USB', 2), ('CW', 3), ('CW-R', 7),
 BANDS = [('160 m', 0), ('80 m', 1), ('60 m', 2), ('40 m', 3), ('30 m', 4),
          ('20 m', 5), ('17 m', 6), ('15 m', 7), ('12 m', 8), ('10 m', 9), ('6 m', 10)]
 BW_PRESETS = [50, 100, 200, 300, 400, 500, 1000, 1800, 2400, 2700, 2800, 4000]  # Hz
+# Functions a USB-knob jog/ring (or a ShuttleXpress button) can be set to drive.
+KNOB_FUNCS = [('VFO A tune', 'vfoa'), ('VFO B tune', 'vfob'), ('CW speed', 'wpm'),
+              ('RIT', 'rit'), ('XIT', 'xit'), ('Bandwidth', 'bw'), ('Radio volume', 'vol')]
 AGC_FAST, AGC_SLOW, AGC_OFF = '002', '004', '000'   # GTnnn (000=off: see notes)
 
 
@@ -854,6 +857,7 @@ class K3Panel(QWidget):
         self._knob_stat = {}                       # per-device status for the label
         self._shuttle_timer = None                 # drives variable-speed ring tuning
         self._shuttle_rate = 0
+        self._shuttle_func = 'vfoa'    # which function the ShuttleXpress jog/ring drives
         self._connect_btns = []
         self._vox_keyed = False                    # True while VOX is holding the radio keyed
         self._vox_deadline = 0.0                   # hang timer
@@ -976,12 +980,14 @@ class K3Panel(QWidget):
         self.receive_tab = self._receive_tab()
         self.transmit_tab = self._transmit_tab()
         self.audio_tab = self._audio_tab()
+        self.knobs_tab = self._knobs_tab()
         self.bridge_tab = self._bridge_tab()
         self.server_tab = self._server_tab()
         self.tabs.addTab(self.radio_tab, 'Radio')
         self.tabs.addTab(self.receive_tab, 'Receive')
         self.tabs.addTab(self.transmit_tab, 'Transmit')
         self.tabs.addTab(self.audio_tab, 'Audio')
+        self.tabs.addTab(self.knobs_tab, 'Knobs')
         self.tabs.addTab(self.bridge_tab, 'Bridge')
         self.tabs.addTab(self.server_tab, 'Server')
         root.addWidget(self.tabs)
@@ -1194,36 +1200,7 @@ class K3Panel(QWidget):
         row.addStretch(1)
         grid.addLayout(row, 2, 0, 1, 6)
 
-        # ---- PowerMate knob ----
-        self.knob_enable = QCheckBox('Knob')
-        self.knob_enable.setToolTip('Use a USB knob (Griffin PowerMate or Contour ShuttleXpress) '
-                                    'to tune, adjust RIT, or change CW speed. PowerMate: tap to '
-                                    'switch function, press-and-turn for fine steps. ShuttleXpress: '
-                                    'jog wheel tunes, the spring ring sweeps at variable speed, and '
-                                    'the leftmost button switches function.')
-        self.knob_enable.toggled.connect(self._on_knob_enable)
-        self.knob_func = QComboBox(); self.knob_func.setFixedWidth(68)
-        self.knob_func.addItem('Tune', 'tune'); self.knob_func.addItem('RIT', 'rit')
-        self.knob_func.addItem('WPM', 'wpm')
-        self.knob_func.setToolTip('What the knob adjusts. Tapping the knob also cycles this.')
-        self.knob_func.activated.connect(self._on_knob_func)
-        self.knob_step = QComboBox(); self.knob_step.setFixedWidth(82)
-        for hz in (1, 5, 10, 15, 25, 50, 100, 500, 1000):
-            self.knob_step.addItem(f'{hz} Hz', hz)
-        self.knob_step.setCurrentIndex(2)          # 10 Hz
-        self.knob_step.setToolTip('Step per detent when the knob tunes or adjusts RIT — '
-                                  'independent of the underlined digit. WPM is always 1/detent; '
-                                  'hold the knob for 1 Hz fine steps.')
-        self.knob_step.activated.connect(
-            lambda _=0: (self.settings.setValue('knob_step', self.knob_step.currentData()),
-                         self.settings.sync()))
-        self.knob_status = QLabel('off'); self.knob_status.setFixedWidth(96)
-        self.knob_status.setStyleSheet('color:#888;')
-        krow = QHBoxLayout()
-        krow.addWidget(self.knob_enable); krow.addWidget(self.knob_func)
-        krow.addWidget(QLabel('Step')); krow.addWidget(self.knob_step)
-        krow.addWidget(self.knob_status); krow.addStretch(1)
-        grid.addLayout(krow, 3, 0, 1, 6)
+        # (USB-knob controls live on the Knobs tab.)
         return g
 
     def _bar(self, rng, fmt):
@@ -2012,8 +1989,18 @@ class K3Panel(QWidget):
         kf = self.knob_func.findData(s.value('knob_func', 'tune'))
         if kf >= 0:
             self.knob_func.setCurrentIndex(kf)
-        if s.value('knob_enable', 'false') in (True, 'true'):
-            self.knob_enable.setChecked(True)      # toggled -> _on_knob_enable starts it
+        _sxdef = ('vfoa', 'vfob', 'wpm', 'rit', 'bw')
+        for i in range(5):
+            code = s.value(f'sx_btn_{i}', _sxdef[i])
+            j = self.sx_btn[i].findData(code)
+            if j >= 0:
+                self.sx_btn[i].setCurrentIndex(j)
+        self._shuttle_func = self.sx_btn[0].currentData()
+        _legacy = s.value('knob_enable', 'false')          # pre-split single 'Knob' toggle
+        if s.value('pm_enable', _legacy) in (True, 'true'):
+            self.pm_enable.setChecked(True)        # toggled -> _on_pm_enable starts it
+        if s.value('sx_enable', _legacy) in (True, 'true'):
+            self.sx_enable.setChecked(True)        # toggled -> _on_sx_enable starts it
         self.vox_thresh.setValue(int(s.value('vox_thresh', 20)))
         self.vox_hang.setValue(int(s.value('vox_hang', 600)))
         self.swmic.setValue(int(s.value('sw_mic', 100)))
@@ -2096,7 +2083,12 @@ class K3Panel(QWidget):
         # after a band change before it answers other commands, so delay the
         # refresh queries or they return the pre-change frequency.
         self.radio.send(cmd)
-        QTimer.singleShot(400, lambda: [self.radio.send(q) for q in ('FA;', 'FB;', 'MD;', 'BW;')])
+        # Re-query the VFOs after the K3 settles (~300 ms after a band change).
+        # Do it twice (400 and 900 ms) so a single dropped reply on the remote
+        # link doesn't leave the frequency/band display showing the old band.
+        for _d in (400, 900):
+            QTimer.singleShot(_d, lambda: [self.radio.send(q)
+                                           for q in ('FA;', 'FB;', 'MD;', 'BW;', 'BN;')])
 
     @staticmethod
     def _mode_class(code):
@@ -2273,6 +2265,8 @@ class K3Panel(QWidget):
             return
         self._persist_tx_for_mode(self._cur_mode_class)   # save the outgoing mode's TX controls
         self._cur_mode_class = cls
+        if self.cw_macros is not None:
+            self.cw_macros._sync_rst_to_mode()      # 599 for CW, 59 for phone
         self._restore_tx_for_mode(cls)                     # recall this mode's TX controls (CP off for DATA)
         pref = self.settings.value(f'key_{cls}', 'vox' if cls == 'cw' else 'ptt')
         vox = (pref == 'vox')
@@ -2584,50 +2578,6 @@ class K3Panel(QWidget):
         self.status.setText(f'RIT {self._fmt_off(self._rit_off)}')
 
     # ---------- PowerMate knob ----------
-    def _on_knob_enable(self, on):
-        self.settings.setValue('knob_enable', 'true' if on else 'false'); self.settings.sync()
-        if on:
-            # PowerMate (one knob + button)
-            if self.powermate is None:
-                try:
-                    from powermate import PowerMate
-                    self.powermate = PowerMate()
-                    self.powermate.rotated.connect(self._knob_rotated)
-                    self.powermate.pressed.connect(self._knob_pressed)
-                    self.powermate.status.connect(
-                        lambda s: self._knob_status_update('PowerMate', s))
-                except Exception as e:
-                    self.status.setText(f'PowerMate: {e}')
-            # ShuttleXpress (jog + shuttle ring + 5 buttons)
-            if self.shuttle_knob is None:
-                try:
-                    from shuttle import ShuttleXpress
-                    self.shuttle_knob = ShuttleXpress()
-                    self.shuttle_knob.jog.connect(self._knob_rotated)
-                    self.shuttle_knob.shuttle.connect(self._shuttle_pos)
-                    self.shuttle_knob.button.connect(self._shuttle_button)
-                    self.shuttle_knob.status.connect(
-                        lambda s: self._knob_status_update('ShuttleXpress', s))
-                except Exception as e:
-                    self.status.setText(f'ShuttleXpress: {e}')
-            started = False
-            for dev in (self.powermate, self.shuttle_knob):
-                if dev is not None and dev.available():
-                    dev.start(); started = True
-            if not started:
-                import sys as _sys
-                pkg = 'evdev' if _sys.platform.startswith('linux') else 'hidapi'
-                self.knob_status.setText(f'no {pkg}')
-                self.status.setText(f'Knob needs {pkg}: pip install {pkg}')
-        else:
-            for dev in (self.powermate, self.shuttle_knob):
-                if dev is not None:
-                    dev.stop()
-            if self._shuttle_timer is not None:
-                self._shuttle_timer.stop(); self._shuttle_timer = None
-            self._knob_stat.clear()
-            self.knob_status.setText('off')
-
     def _knob_status_update(self, dev, s):
         # Several knobs may be enabled at once; show the one that is connected.
         import sys as _sys
@@ -2659,22 +2609,122 @@ class K3Panel(QWidget):
         pos = self._shuttle_rate
         if not pos or not self.radio.connected:
             return
-        step = self.knob_step.currentData() or 10
-        self._tune_by((1 if pos > 0 else -1) * abs(pos) * step)   # Hz per 100 ms tick
+        # The ring is a rate control: apply |pos| detents of the active function per tick.
+        self._knob_apply(self._shuttle_func, (1 if pos > 0 else -1) * abs(pos))
 
     def _shuttle_button(self, idx, down):
-        if not down:
+        # Each button picks what the jog/ring adjusts (configured on the Knobs tab).
+        if not down or idx < 0 or idx >= len(getattr(self, 'sx_btn', [])):
             return
-        if idx == 0:                               # leftmost button cycles the function
-            i = (self.knob_func.currentIndex() + 1) % self.knob_func.count()
-            self.knob_func.setCurrentIndex(i); self._on_knob_func()
-        else:
-            # Unassigned for now -- shown so you can learn the numbering when testing.
-            self.status.setText(f'Knob button {idx + 1} (unassigned)')
+        func = self.sx_btn[idx].currentData()
+        self._shuttle_func = func
+        if func == 'rit' and not self.rit_btn.isChecked():
+            self.rit_btn.setChecked(True); self.radio.send('RT1;')
+        elif func == 'xit' and not self.xit_btn.isChecked():
+            self.xit_btn.setChecked(True); self.radio.send('XT1;')
+        label = dict((c, l) for l, c in KNOB_FUNCS).get(func, func)
+        self.status.setText(f'ShuttleXpress jog: {label}')
 
     def _on_knob_func(self, _=0):
         self.settings.setValue('knob_func', self.knob_func.currentData()); self.settings.sync()
         self.status.setText(f'Knob: {self.knob_func.currentText()}')
+
+    def _on_pm_enable(self, on):
+        self.settings.setValue('pm_enable', 'true' if on else 'false'); self.settings.sync()
+        if on:
+            if self.powermate is None:
+                try:
+                    from powermate import PowerMate
+                    self.powermate = PowerMate()
+                    self.powermate.rotated.connect(self._knob_rotated)
+                    self.powermate.pressed.connect(self._knob_pressed)
+                    self.powermate.status.connect(lambda st: self._knob_status_update('PowerMate', st))
+                except Exception as e:
+                    self.status.setText(f'PowerMate: {e}')
+            if self.powermate is not None and self.powermate.available():
+                self.powermate.start()
+            elif self.powermate is not None:
+                self._knob_nopkg()
+        elif self.powermate is not None:
+            self.powermate.stop()
+            self.knob_status.setText('off')
+
+    def _on_sx_enable(self, on):
+        self.settings.setValue('sx_enable', 'true' if on else 'false'); self.settings.sync()
+        if on:
+            if self.shuttle_knob is None:
+                try:
+                    from shuttle import ShuttleXpress
+                    self.shuttle_knob = ShuttleXpress()
+                    self.shuttle_knob.jog.connect(self._shuttle_jog)
+                    self.shuttle_knob.shuttle.connect(self._shuttle_pos)
+                    self.shuttle_knob.button.connect(self._shuttle_button)
+                    self.shuttle_knob.status.connect(lambda st: self._knob_status_update('ShuttleXpress', st))
+                except Exception as e:
+                    self.status.setText(f'ShuttleXpress: {e}')
+            if self.shuttle_knob is not None and self.shuttle_knob.available():
+                self.shuttle_knob.start()
+            elif self.shuttle_knob is not None:
+                self._knob_nopkg()
+        else:
+            if self.shuttle_knob is not None:
+                self.shuttle_knob.stop()
+            if self._shuttle_timer is not None:
+                self._shuttle_timer.stop(); self._shuttle_timer = None
+            self.knob_status.setText('off')
+
+    def _knob_nopkg(self):
+        import sys as _sys
+        pkg = 'evdev' if _sys.platform.startswith('linux') else 'hidapi'
+        self.knob_status.setText(f'no {pkg}')
+        self.status.setText(f'Knob needs {pkg}: pip install {pkg}')
+
+    def _on_sx_btn(self, i):
+        self.settings.setValue(f'sx_btn_{i}', self.sx_btn[i].currentData()); self.settings.sync()
+
+    def _shuttle_jog(self, delta):
+        # ShuttleXpress jog wheel: drive whichever function the last-pressed button chose.
+        self._knob_turned = True
+        self._knob_apply(self._shuttle_func, delta)
+
+    def _knob_apply(self, func, delta, fine=False):
+        # Apply +/- detents to one jog function. Shared by PowerMate and ShuttleXpress.
+        if not self.radio.connected or not func:
+            return
+        if func == 'wpm':
+            self._knob_wpm(delta); return
+        if func == 'vol':
+            self._vol_adjust(delta); return
+        if func == 'bw':
+            self._bw_step(delta); return
+        step = 1 if fine else (self.knob_step.currentData() or 10)
+        hz = delta * step
+        if func == 'vfob':
+            self._tune_b_by(hz)
+        elif func in ('rit', 'xit'):
+            self._rit_adjust(hz)
+        else:                                   # 'vfoa' (and legacy 'tune')
+            self._tune_by(hz)
+
+    def _tune_b_by(self, hz):
+        self.vfob.set_hz(self.vfob.hz + int(hz))
+        self.radio.send(f'FB{self.vfob.hz:011d};')
+
+    def _vol_adjust(self, delta):
+        v = max(0, min(255, self.af.value() + int(delta) * 4))
+        if v != self.af.value():
+            self.af.setValue(v)
+            self.radio.send(f'AG{v:03d};')
+            self.settings.setValue('af', v)
+
+    def _bw_step(self, delta):
+        cur = self.bw_box.currentData()
+        try:
+            i = BW_PRESETS.index(cur)
+        except ValueError:
+            i = 0
+        i = max(0, min(len(BW_PRESETS) - 1, i + int(round(delta))))
+        self._set_bw_a(BW_PRESETS[i])
 
     def _knob_pressed(self, down):
         if down:
@@ -2694,16 +2744,7 @@ class K3Panel(QWidget):
         if not self.radio.connected:
             return
         self._knob_turned = True
-        func = self.knob_func.currentData()
-        if func == 'wpm':
-            self._knob_wpm(delta)
-            return
-        step = 1 if self._knob_fine else (self.knob_step.currentData() or 10)
-        hz = delta * step
-        if func == 'rit':
-            self._rit_adjust(hz)
-        else:
-            self._tune_by(hz)
+        self._knob_apply(self.knob_func.currentData(), delta, fine=self._knob_fine)
 
     def _tune_by(self, hz):
         self.vfoa.set_hz(self.vfoa.hz + int(hz))   # clamps internally; emits no signal
@@ -2826,6 +2867,75 @@ class K3Panel(QWidget):
         entry.clear()
 
     # ---------- audio lifecycle ----------
+    def _knobs_tab(self):
+        w = QWidget(); lay = QVBoxLayout(w)
+        # Shared step per detent (tune / RIT / XIT).
+        self.knob_step = QComboBox(); self.knob_step.setFixedWidth(90)
+        for hz in (1, 5, 10, 15, 25, 50, 100, 500, 1000):
+            self.knob_step.addItem(f'{hz} Hz', hz)
+        self.knob_step.setCurrentIndex(2)          # 10 Hz
+        self.knob_step.setToolTip('Step per detent when a knob tunes or adjusts RIT/XIT. '
+                                  'CW speed is 1 wpm/detent; volume and bandwidth step one unit. '
+                                  'On the PowerMate, press-and-turn for 1 Hz fine steps.')
+        self.knob_step.activated.connect(
+            lambda _=0: (self.settings.setValue('knob_step', self.knob_step.currentData()),
+                         self.settings.sync()))
+        self.knob_status = QLabel('off'); self.knob_status.setFixedWidth(96)
+        self.knob_status.setStyleSheet('color:#888;')
+
+        # ----- Griffin PowerMate (one knob + button) -----
+        pm = QGroupBox('Griffin PowerMate'); pg = QGridLayout(pm)
+        self.pm_enable = QCheckBox('Enable')
+        self.pm_enable.toggled.connect(self._on_pm_enable)
+        self.knob_func = QComboBox(); self.knob_func.setFixedWidth(80)
+        self.knob_func.addItem('Tune', 'tune'); self.knob_func.addItem('RIT', 'rit')
+        self.knob_func.addItem('WPM', 'wpm')
+        self.knob_func.setToolTip('What the PowerMate knob adjusts. Tap the knob to cycle this; '
+                                  'press-and-turn for 1 Hz fine steps.')
+        self.knob_func.activated.connect(self._on_knob_func)
+        pg.addWidget(self.pm_enable, 0, 0)
+        pg.addWidget(QLabel('Knob adjusts'), 0, 1)
+        pg.addWidget(self.knob_func, 0, 2)
+        pg.addWidget(self.knob_status, 0, 3)
+        pg.setColumnStretch(3, 1)
+        n1 = QLabel('Tap the knob to cycle its function; press-and-turn for fine 1 Hz steps.')
+        n1.setStyleSheet('color:#888;'); n1.setWordWrap(True)
+        pg.addWidget(n1, 1, 0, 1, 4)
+        lay.addWidget(pm)
+
+        # ----- Contour ShuttleXpress (jog + spring ring + 5 buttons) -----
+        sx = QGroupBox('Contour ShuttleXpress'); sg = QGridLayout(sx)
+        self.sx_enable = QCheckBox('Enable')
+        self.sx_enable.toggled.connect(self._on_sx_enable)
+        sg.addWidget(self.sx_enable, 0, 0, 1, 2)
+        sg.addWidget(QLabel('Press a button to choose what the jog wheel and ring adjust:'),
+                     1, 0, 1, 2)
+        self.sx_btn = []
+        _def = ('vfoa', 'vfob', 'wpm', 'rit', 'bw')
+        for i in range(5):
+            cb = QComboBox()
+            for lbl, code in KNOB_FUNCS:
+                cb.addItem(lbl, code)
+            j = cb.findData(_def[i])
+            cb.setCurrentIndex(j if j >= 0 else 0)
+            cb.activated.connect(lambda _=0, i=i: self._on_sx_btn(i))
+            self.sx_btn.append(cb)
+            sg.addWidget(QLabel(f'Button {i + 1}'), 2 + i, 0)
+            sg.addWidget(cb, 2 + i, 1)
+        sg.setColumnStretch(1, 1)
+        n2 = QLabel('The spring ring sweeps the selected function at variable speed; '
+                    'it springs back to centre to stop.')
+        n2.setStyleSheet('color:#888;'); n2.setWordWrap(True)
+        sg.addWidget(n2, 7, 0, 1, 2)
+        lay.addWidget(sx)
+
+        srow = QHBoxLayout()
+        srow.addWidget(QLabel('Step per detent')); srow.addWidget(self.knob_step)
+        srow.addStretch(1)
+        lay.addLayout(srow)
+        lay.addStretch(1)
+        return w
+
     def _make_audio(self):
         if AudioIO is None or self.radio.link is None:
             return
@@ -3438,6 +3548,19 @@ class CWMacros(QWidget):
         self.s.sync()
         ev.accept()
 
+    def _rst_default(self):
+        # 599 for CW/data, 59 for phone (SSB/AM/FM), following the radio's mode.
+        cls = getattr(self.panel, '_cur_mode_class', None)
+        return '59' if cls in ('ssb', 'amfm') else '599'
+
+    def _sync_rst_to_mode(self):
+        # Update the RST fields to match the current mode, but only while they
+        # still hold a default (599/59/blank) so a hand-typed report is kept.
+        want = self._rst_default()
+        for e in (getattr(self, 'rst_entry', None), getattr(self, 'rst_r_entry', None)):
+            if e is not None and e.text().strip() in ('599', '59', ''):
+                e.setText(want)
+
     def _main_tab(self):
         w = QWidget(); lay = QVBoxLayout(w)
         lay.setContentsMargins(4, 4, 4, 4); lay.setSpacing(4)
@@ -3481,9 +3604,9 @@ class CWMacros(QWidget):
         qso.addWidget(QLabel('Call'))
         self.call_entry = QLineEdit(); self.call_entry.setFixedWidth(84); qso.addWidget(self.call_entry)
         qso.addWidget(QLabel('RST'))
-        self.rst_entry = QLineEdit('599'); self.rst_entry.setFixedWidth(42); qso.addWidget(self.rst_entry)
+        self.rst_entry = QLineEdit(self._rst_default()); self.rst_entry.setFixedWidth(42); qso.addWidget(self.rst_entry)
         qso.addWidget(QLabel('R'))                 # RST received (for the log)
-        self.rst_r_entry = QLineEdit('599'); self.rst_r_entry.setFixedWidth(42); qso.addWidget(self.rst_r_entry)
+        self.rst_r_entry = QLineEdit(self._rst_default()); self.rst_r_entry.setFixedWidth(42); qso.addWidget(self.rst_r_entry)
         qso.addWidget(QLabel('CNT'))               # serial we send (the counter)
         self.nr_entry = QLineEdit(str(self.serial)); self.nr_entry.setFixedWidth(48)
         self.nr_entry.setMaxLength(4); qso.addWidget(self.nr_entry)
@@ -4396,6 +4519,19 @@ def main():
                        ('GTK_IM_MODULE', 'none'),
                        ('XMODIFIERS', '@im=none')):
             os.environ.setdefault(_k, _v)
+        # A frozen (PyInstaller) build bundles its own, older GLib. Loading
+        # the host's system GIO/gvfs modules into it crashes with an undefined
+        # 'g_task_set_static_name' (seen on Mint 22.3 the instant a GIO path is
+        # touched). Point GIO at an empty dir in the frozen build so those
+        # system modules are skipped. From source we use the system GLib, which
+        # matches, so GIO is left alone.
+        if getattr(sys, 'frozen', False):
+            _gio = os.path.expanduser('~/.k3panel/gio-empty')
+            try:
+                os.makedirs(_gio, exist_ok=True)
+                os.environ.setdefault('GIO_MODULE_DIR', _gio)
+            except OSError:
+                pass
     # Python's default thread switch interval is 5 ms: a background thread (the
     # software CW keyer) can be held off the GIL that long by the GUI, the audio
     # callbacks or the link loop, which is heard as keying latency and jitter.

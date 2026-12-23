@@ -52,6 +52,17 @@ if ! grep -Eq "^__version__ *= *'$VERSION'$" k3panel.py; then
 fi
 grep -nE "^__version__" k3panel.py
 
+# Date-stamp this version's CHANGELOG heading: "## [VERSION] - Unreleased"
+# becomes "## [VERSION] - YYYY-MM-DD" so released entries self-date. No-op if
+# the heading is absent or already dated. (-i.bak works on both BSD/macOS and
+# GNU sed.)
+today="$(date +%Y-%m-%d)"
+if grep -q "^## \[$VERSION\] - Unreleased\$" CHANGELOG.md 2>/dev/null; then
+  echo ">> dating CHANGELOG [$VERSION] -> $today"
+  sed -i.bak "s/^## \[$VERSION\] - Unreleased\$/## [$VERSION] - $today/" CHANGELOG.md
+  rm -f CHANGELOG.md.bak
+fi
+
 # Commit whatever is pending (version bump + your CHANGELOG edits + code).
 if [ -n "$(git status --porcelain)" ]; then
   echo ">> committing release on dev"
