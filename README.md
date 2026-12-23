@@ -61,6 +61,33 @@ python3 k3panel.py
 Keep the physical RemoteRig **control box off** — the radio-side box accepts a
 single connection at a time.
 
+## Running on Linux from source
+
+On most Linux desktops the simplest, most reliable way to run k3panel is from
+source against the system Python — no bundled libraries to clash with your
+distribution. On Debian/Ubuntu/Mint:
+
+```
+sudo apt install -y git python3-pyqt6 python3-numpy python3-serial \
+                    python3-sounddevice python3-rtmidi libportaudio2 python3-pip
+git clone https://github.com/cwpowell/k3panel ~/k3panel
+cd ~/k3panel
+python3 k3panel.py
+```
+
+To update later: `cd ~/k3panel && git pull`.
+
+Notes:
+
+- If audio devices don't appear or you get an "audio not running" notice, the
+  `python3-sounddevice` package above is what provides the backend; for routing
+  to USB/Bluetooth headsets you may also need `sudo apt install libasound2-plugins`.
+- On some desktops (seen on Linux Mint 22.3) the system accessibility bridge can
+  segfault Qt apps on text entry. k3panel 1.8.1+ disables that bridge itself at
+  startup, so no workaround is needed. (On an older version, launch with
+  `NO_AT_BRIDGE=1 QT_ACCESSIBILITY=0 python3 k3panel.py`.)
+- Optional tuning-knob support uses `evdev` on Linux: `sudo apt install python3-evdev`.
+
 ## Configuration
 
 Enter the radio-side RRC IP, the starting UDP port (default `45025`; the app uses

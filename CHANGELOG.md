@@ -6,39 +6,18 @@ release candidates tested on the dev branch (1.1rc0). The running version is sho
 in the window title and on the Server tab, and is the single source in `k3panel.py`
 (`__version__`) that the build scripts read.
 
-## [1.8rc4] - Unreleased
+## [1.8.1] - Unreleased
 
 Fixed
-- **Elongated final element on EVERY keyer (paddle, Vail, HaliKey, macros).** The fix is
-  now in the link layer, where it belongs: after any key-up, rrclink sends a couple of
-  trailing key-ups so the radio-end box commits that up and releases the key, instead of
-  holding the last key-down until its ~2 s stuck-key timeout (the long dah at the end of
-  "X" in 5H3DX, heard on the paddle too). A key-down cancels the pending flush, so normal
-  keying is unaffected. The macro-specific flush from rc3 is removed in favor of this
-  shared one.
+- **Crash on text entry on some Linux desktops (e.g. Linux Mint 22.3).** Clicking into a
+  field (the Server-tab IP box, a CW macro box) and typing segfaulted the app, preceded
+  by an `atk-bridge ... unknown signature` warning. The cause is the desktop AT-SPI
+  accessibility bridge, not k3panel. On Linux the app now sets `NO_AT_BRIDGE=1` /
+  `QT_ACCESSIBILITY=0` (plus input-method isolation) at startup via `setdefault`, so it
+  works out of the box while still letting a user override any of these from the
+  environment. No effect on macOS or Windows.
 
-## [1.8rc3] - Unreleased
-
-Fixed
-- **Direct-keyed macros: elongated final element and occasional stutter.** The RRC
-  reproduces each edge's length from the next edge's arrival, so the final key-up of a
-  macro had nothing after it and the last key-down hung until the box's safety timeout
-  (e.g. the long dah at the end of "X" in 5H3DX). Macro keying now sends a few trailing
-  key-ups to commit that final up so the key releases immediately. The per-edge wait is
-  also now a precise sleep (busy-spin tail) and the speed hint is set before keying, to
-  cut the occasional jitter-induced stutter/mangle.
-
-## [1.8rc2] - Unreleased
-
-Fixed
-- **Direct (channel 05) macro keying now actually keys the radio (and its sidetone).**
-  The first cut sent both edges of each element at once with the key-up stamped an
-  element into the future, which overran the radio-end jitter buffer — so the radio
-  never keyed cleanly and no RF or sidetone came back. Edges are now delivered in real
-  time on a timing grid (key down, hold the element, key up), exactly like the Test Key
-  and paddle, so the radio keys normally and its own CW sidetone echoes back as usual.
-
-## [1.8rc1] - Unreleased
+## [1.8] - 2026-12-22
 
 Changed
 - **Macros can key over channel 05 (the paddle's path) for reliability.** On a remote
@@ -48,10 +27,6 @@ Changed
   settings) defaults to **Direct (channel 05)**, sending macros as real key edges like
   the paddle and Test Key — loss-tolerant, with even PARIS timing. **Radio keyer (KY)**
   keeps the old behavior. Stop aborts either path.
-
-## [1.8rc0] - Unreleased
-
-Changed
 - **Output latency is now an adjustable spinbox (40–600 ms)** instead of a Low/High
   preset, so it can be set larger than the jitter buffer. A deeper output buffer rides
   out GUI stalls and network bursts without crackle, at the cost of more delay. (Note:
@@ -62,6 +37,18 @@ Changed
   the Elecraft radios behave (select the kHz digit → sub-kHz digits go to 000).
 
 Fixed
+- **Elongated final element on every keyer (paddle, Vail, HaliKey, macros).** The RRC
+  reproduces each edge's length from the next edge's arrival, so a final key-up with
+  nothing after it left the last key-down hanging until the box's ~2 s stuck-key timeout
+  (the long dah at the end of "X" in 5H3DX, heard on the paddle too). rrclink now sends a
+  couple of trailing key-ups after any key-up so the radio-end box commits it and
+  releases the key immediately; a key-down cancels the pending flush, so normal keying is
+  unaffected.
+- **Direct (channel 05) macro keying keys the radio and its sidetone.** Edges are
+  delivered in real time on a PARIS timing grid (key down, hold the element, key up),
+  exactly like the Test Key and paddle, so the radio keys cleanly and its own CW sidetone
+  echoes back. The per-edge wait is a precise sleep (busy-spin tail) and the speed hint is
+  set before keying, cutting the occasional jitter-induced stutter.
 - **CW macro buttons / function keys far more reliable.** The K3 keyer buffer silently
   discards a `KY` sent while it is still full, which is why a macro or function key
   pressed while another was still sounding sometimes did nothing. Keying now holds its

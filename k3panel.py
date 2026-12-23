@@ -57,7 +57,7 @@ from PyQt6.QtWidgets import (                                      # noqa: E402
 
 # Single source of truth for the app version. The window title shows it, the
 # Server tab shows it, and the build scripts read it from here (see build/).
-__version__ = '1.8'
+__version__ = '1.8.1'
 
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
@@ -4381,6 +4381,21 @@ def resource_path(name):
 
 
 def main():
+    # On Linux, isolate from desktop integration layers that crash Qt apps
+    # built against a different library generation than the running system.
+    # The AT-SPI accessibility bridge in particular segfaults on text entry
+    # on some distros (seen on Linux Mint 22.3: an 'atk-bridge ... unknown
+    # signature' warning immediately precedes the crash when a field gains
+    # focus). NO_AT_BRIDGE / QT_ACCESSIBILITY=0 disable that bridge; the IM
+    # settings avoid a second class of input-method crash. All use setdefault
+    # so a user who needs these can still override them from the environment.
+    if sys.platform.startswith('linux'):
+        for _k, _v in (('NO_AT_BRIDGE', '1'),
+                       ('QT_ACCESSIBILITY', '0'),
+                       ('QT_IM_MODULE', 'none'),
+                       ('GTK_IM_MODULE', 'none'),
+                       ('XMODIFIERS', '@im=none')):
+            os.environ.setdefault(_k, _v)
     # Python's default thread switch interval is 5 ms: a background thread (the
     # software CW keyer) can be held off the GIL that long by the GUI, the audio
     # callbacks or the link loop, which is heard as keying latency and jitter.
