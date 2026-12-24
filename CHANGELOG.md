@@ -6,6 +6,20 @@ release candidates tested on the dev branch (1.1rc0). The running version is sho
 in the window title and on the Server tab, and is the single source in `k3panel.py`
 (`__version__`) that the build scripts read.
 
+## [1.8.3] - 2026-12-24
+
+Added
+- **CW macro profiles.** The CW window has a named-profile selector (Save / Del): each
+  profile stores its own macros, F-key assignments and grid size (rows × columns), so you
+  can switch setups on the fly — e.g. “Working DX”, “Running DX”, “Contest” — with one row of
+  macros in one and two in another. Edits auto-save to the active profile.
+- **UTC clock in the CW window** (top-right), for judging the age of DX-cluster / dxsummit spots.
+- **Station profiles carry your identity.** Server-tab connection profiles now also store
+  callsign, location and grid square. Selecting a profile sets your operating identity (and
+  the CW window's My Call); logged QSOs record the active profile's callsign and grid
+  (STATION_CALLSIGN / MY_GRIDSQUARE), while the log destination stays the same — so NK8O at
+  three locations (and 5H3DX) each log correctly.
+
 ## [1.8.2] - 2026-12-23
 
 Fixed
@@ -34,7 +48,7 @@ Changed
 - **release.sh date-stamps the CHANGELOG** heading ("… - Unreleased" → the release date)
   so released versions self-date.
 
-## [1.8.1] - Unreleased
+## [1.8.1] - 2026-12-23
 
 Fixed
 - **Crash on text entry on some Linux desktops (e.g. Linux Mint 22.3).** Clicking into a

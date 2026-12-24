@@ -57,7 +57,7 @@ from PyQt6.QtWidgets import (                                      # noqa: E402
 
 # Single source of truth for the app version. The window title shows it, the
 # Server tab shows it, and the build scripts read it from here (see build/).
-__version__ = '1.8.2'
+__version__ = '1.8.3'
 
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
@@ -1822,6 +1822,23 @@ class K3Panel(QWidget):
         grid.addWidget(self.codec_box, 4, 1, 1, 2)
         lay.addWidget(box)
 
+        idbox = QGroupBox('Operating identity (saved with this profile)')
+        ig = QGridLayout(idbox)
+        self.op_call_edit = QLineEdit(); self.op_call_edit.setFixedWidth(120)
+        self.op_call_edit.setPlaceholderText('e.g. NK8O or 5H3DX')
+        self.op_loc_edit = QLineEdit()
+        self.op_loc_edit.setPlaceholderText('location / QTH (your end)')
+        self.op_grid_edit = QLineEdit(); self.op_grid_edit.setFixedWidth(90)
+        self.op_grid_edit.setPlaceholderText('grid, e.g. EN91')
+        for e in (self.op_call_edit, self.op_loc_edit, self.op_grid_edit):
+            e.editingFinished.connect(self._on_identity_edited)
+        idbox.setToolTip('Your callsign, location and grid for this station profile. Logged QSOs '
+                         'use the active profile\'s call and grid; the CW window\'s My Call follows it.')
+        ig.addWidget(QLabel('Call'), 0, 0); ig.addWidget(self.op_call_edit, 0, 1)
+        ig.addWidget(QLabel('Location'), 1, 0); ig.addWidget(self.op_loc_edit, 1, 1, 1, 2)
+        ig.addWidget(QLabel('Grid'), 2, 0); ig.addWidget(self.op_grid_edit, 2, 1)
+        lay.addWidget(idbox)
+
         row = QHBoxLayout()
         self.connect_btn2 = QPushButton('Connect'); self.connect_btn2.clicked.connect(self.toggle_connect)
         self._connect_btns.append(self.connect_btn2)
@@ -1862,6 +1879,19 @@ class K3Panel(QWidget):
     def _store_profiles(self, d):
         self.settings.setValue('profiles', json.dumps(d)); self.settings.sync()
 
+    def _on_identity_edited(self):
+        call = self.op_call_edit.text().strip().upper()
+        grid = self.op_grid_edit.text().strip().upper()
+        self.op_call_edit.setText(call); self.op_grid_edit.setText(grid)
+        self.settings.setValue('op_call', call)
+        self.settings.setValue('op_loc', self.op_loc_edit.text().strip())
+        self.settings.setValue('op_grid', grid)
+        if call:
+            self.settings.setValue('cw_mycall', call)   # macros' <MYCALL> + CW My Call follow
+        self.settings.sync()
+        if call and self.cw_macros is not None:
+            self.cw_macros.mycall_edit.setText(call)
+
     def _refresh_profile_combo(self, select=None):
         self.profile_combo.blockSignals(True)
         self.profile_combo.clear()
@@ -1878,6 +1908,10 @@ class K3Panel(QWidget):
         self.ip_edit.setText(prof.get('ip', ''))
         self.port_edit.setText(str(prof.get('port', '13000')))
         self.pw_edit.setText(prof.get('pw', ''))
+        self.op_call_edit.setText(prof.get('call', ''))
+        self.op_loc_edit.setText(prof.get('loc', ''))
+        self.op_grid_edit.setText(prof.get('grid', ''))
+        self._on_identity_edited()
         if 'codec' in prof and hasattr(self, 'codec_box'):
             try:
                 ci = int(prof['codec'])
@@ -1902,6 +1936,9 @@ class K3Panel(QWidget):
         prof = {'ip': self.ip_edit.text().strip(),
                 'port': self.port_edit.text().strip() or '13000',
                 'pw': self.pw_edit.text()}
+        prof['call'] = self.op_call_edit.text().strip().upper()
+        prof['loc'] = self.op_loc_edit.text().strip()
+        prof['grid'] = self.op_grid_edit.text().strip().upper()
         if hasattr(self, 'codec_box'):
             prof['codec'] = self.codec_box.currentIndex()
         if hasattr(self, 'out_combo'):
@@ -1982,6 +2019,9 @@ class K3Panel(QWidget):
         self.serial_edit.setText(s.value('bridge_serials', '') or '')
         self.bridge_auto.setChecked(s.value('bridge_auto', 'true') in (True, 'true'))
         # PowerMate knob
+        self.op_call_edit.setText(s.value('op_call', '') or '')
+        self.op_loc_edit.setText(s.value('op_loc', '') or '')
+        self.op_grid_edit.setText(s.value('op_grid', '') or '')
         kstep = int(s.value('knob_step', 10))
         ki = self.knob_step.findData(kstep)
         if ki >= 0:
@@ -3494,6 +3534,19 @@ class CWMacros(QWidget):
         self.cols = max(1, min(8, self._int('cw_cols', 4)))
         self.macros = self._load_macros()
         self.fkeymap = self._load_fkeymap()        # {'F1': macro-index, ...}
+        # Named macro profiles ("Working DX", "Running DX", "Contest", ...): each
+        # bundles the macros, the F-key map and the grid size, selectable on the
+        # fly from the CW tab. Independent of which station profile is connected.
+        self._loading_profile = False
+        self.macro_profiles = self._load_macro_profiles()
+        self.macro_profile = self.s.value('cw_macro_profile', '') or ''
+        if not self.macro_profiles:
+            self.macro_profiles = {'Default': self._current_bundle()}
+            self.macro_profile = 'Default'
+            self._store_macro_profiles(self.macro_profiles)
+            self.s.setValue('cw_macro_profile', 'Default'); self.s.sync()
+        elif self.macro_profile not in self.macro_profiles:
+            self.macro_profile = sorted(self.macro_profiles, key=str.lower)[0]
         self.fkey_combos = []
         self.buttons = []
         self._build()
@@ -3526,6 +3579,110 @@ class CWMacros(QWidget):
 
     def _save_macros(self):
         self.s.setValue('cw_macros', json.dumps(self.macros)); self.s.sync()
+        self._sync_current_profile()
+
+    # ---------- named macro profiles ----------
+    def _current_bundle(self):
+        return {'rows': self.rows, 'cols': self.cols,
+                'macros': [list(m) for m in self.macros],
+                'fkeymap': {k: int(v) for k, v in self.fkeymap.items()}}
+
+    def _load_macro_profiles(self):
+        raw = self.s.value('cw_macro_profiles', '')
+        if raw:
+            try:
+                d = json.loads(raw)
+                if isinstance(d, dict):
+                    return {str(k): v for k, v in d.items()}
+            except Exception:
+                pass
+        return {}
+
+    def _store_macro_profiles(self, d):
+        self.s.setValue('cw_macro_profiles', json.dumps(d)); self.s.sync()
+
+    def _sync_current_profile(self):
+        # Keep the active profile's stored copy in step with live edits.
+        if getattr(self, '_loading_profile', False):
+            return
+        name = getattr(self, 'macro_profile', '')
+        profs = getattr(self, 'macro_profiles', None)
+        if not name or profs is None:
+            return
+        profs[name] = self._current_bundle()
+        self._store_macro_profiles(profs)
+
+    def _apply_bundle(self, b):
+        self._loading_profile = True
+        try:
+            self.rows = max(1, min(8, int(b.get('rows', self.rows))))
+            self.cols = max(1, min(8, int(b.get('cols', self.cols))))
+            self.macros = self._fit([list(m) for m in b.get('macros', [])], self.rows * self.cols)
+            self.fkeymap = {k: int(v) for k, v in b.get('fkeymap', {}).items() if k in self.FKEYS}
+            self.s.setValue('cw_rows', self.rows); self.s.setValue('cw_cols', self.cols)
+            self._save_macros(); self._save_fkeymap()
+            if hasattr(self, 'rows_spin'):
+                self.rows_spin.blockSignals(True); self.rows_spin.setValue(self.rows); self.rows_spin.blockSignals(False)
+                self.cols_spin.blockSignals(True); self.cols_spin.setValue(self.cols); self.cols_spin.blockSignals(False)
+            self._rebuild_grid()
+            if hasattr(self, '_rebuild_edit_grid'):
+                self._rebuild_edit_grid()
+        finally:
+            self._loading_profile = False
+
+    def _refresh_macro_profile_combo(self, select=None):
+        if not hasattr(self, 'macro_profile_combo'):
+            return
+        self.macro_profile_combo.blockSignals(True)
+        self.macro_profile_combo.clear()
+        self.macro_profile_combo.addItems(sorted(self.macro_profiles, key=str.lower))
+        name = select or self.macro_profile
+        i = self.macro_profile_combo.findText(name)
+        if i >= 0:
+            self.macro_profile_combo.setCurrentIndex(i)
+        elif name:
+            self.macro_profile_combo.setEditText(name)
+        self.macro_profile_combo.blockSignals(False)
+
+    def _on_macro_profile(self):
+        name = self.macro_profile_combo.currentText().strip()
+        if name and name in self.macro_profiles:
+            self.macro_profile = name
+            self.s.setValue('cw_macro_profile', name); self.s.sync()
+            self._apply_bundle(self.macro_profiles[name])
+
+    def _save_macro_profile(self):
+        name = self.macro_profile_combo.currentText().strip()
+        if not name:
+            self.panel.status.setText('Type a profile name, then Save.')
+            return
+        self.macro_profiles[name] = self._current_bundle()
+        self._store_macro_profiles(self.macro_profiles)
+        self.macro_profile = name
+        self.s.setValue('cw_macro_profile', name); self.s.sync()
+        self._refresh_macro_profile_combo(select=name)
+        self.panel.status.setText(f'Saved macro profile “{name}”.')
+
+    def _delete_macro_profile(self):
+        name = self.macro_profile_combo.currentText().strip()
+        if name not in self.macro_profiles:
+            return
+        del self.macro_profiles[name]
+        if not self.macro_profiles:
+            self.macro_profiles = {'Default': self._current_bundle()}
+            name = 'Default'
+        else:
+            name = sorted(self.macro_profiles, key=str.lower)[0]
+        self.macro_profile = name
+        self._store_macro_profiles(self.macro_profiles)
+        self.s.setValue('cw_macro_profile', name); self.s.sync()
+        self._refresh_macro_profile_combo(select=name)
+        self._apply_bundle(self.macro_profiles[name])
+
+    def _tick_utc(self):
+        from datetime import datetime, timezone
+        if hasattr(self, 'utc_clock'):
+            self.utc_clock.setText(datetime.now(timezone.utc).strftime('%H:%M:%S UTC'))
 
     # ---------- build ----------
     def _build(self):
@@ -3546,6 +3703,8 @@ class CWMacros(QWidget):
         if not getattr(self.panel, '_shutting_down', False):
             self.s.setValue('cw_open', 'false')
         self.s.sync()
+        if getattr(self, '_utc_timer', None) is not None:
+            self._utc_timer.stop()
         ev.accept()
 
     def _rst_default(self):
@@ -3591,6 +3750,32 @@ class CWMacros(QWidget):
         logset.clicked.connect(self._log_setup)
         top.addWidget(logset)
         lay.addLayout(top)
+
+        # Macro-profile selector (switch macro sets on the fly) + UTC clock.
+        prow = QHBoxLayout()
+        prow.addWidget(QLabel('Profile'))
+        self.macro_profile_combo = QComboBox(); self.macro_profile_combo.setEditable(True)
+        self.macro_profile_combo.setFixedWidth(120)
+        self.macro_profile_combo.setToolTip('Named macro set (its macros, F-keys and grid size). '
+                                            'Pick one to switch on the fly; type a new name and Save.')
+        self.macro_profile_combo.activated.connect(lambda _=0: self._on_macro_profile())
+        prow.addWidget(self.macro_profile_combo)
+        pm_save = QPushButton('Save'); pm_save.setFixedWidth(52)
+        pm_save.setToolTip('Save the current macros / F-keys / grid under this profile name.')
+        pm_save.clicked.connect(self._save_macro_profile)
+        pm_del = QPushButton('Del'); pm_del.setFixedWidth(44)
+        pm_del.setToolTip('Delete the selected macro profile.')
+        pm_del.clicked.connect(self._delete_macro_profile)
+        prow.addWidget(pm_save); prow.addWidget(pm_del)
+        prow.addStretch(1)
+        self.utc_clock = QLabel('--:--:-- UTC')
+        self.utc_clock.setStyleSheet('font-family: monospace; font-weight: bold; color:#2e7d32;')
+        self.utc_clock.setToolTip('Current UTC — handy for judging the age of DX-cluster / dxsummit spots.')
+        prow.addWidget(self.utc_clock)
+        lay.addLayout(prow)
+        self._refresh_macro_profile_combo()
+        self._utc_timer = QTimer(self); self._utc_timer.timeout.connect(self._tick_utc)
+        self._utc_timer.start(1000); self._tick_utc()
 
         # Macro buttons first; the QSO entry lines sit below them.
         self.grid_host = QWidget(); self.grid_lay = QGridLayout(self.grid_host)
@@ -4152,6 +4337,7 @@ class CWMacros(QWidget):
 
     def _save_fkeymap(self):
         self.s.setValue('cw_fkeymap', json.dumps(self.fkeymap)); self.s.sync()
+        self._sync_current_profile()
 
     def _install_fkeys(self):
         self._fk_shortcuts = []
@@ -4250,6 +4436,7 @@ class CWMacros(QWidget):
         qth = self.qth_entry.text().strip()
         cmt = self.cmt_entry.text().strip()
         mycall = self.mycall()
+        mygrid = self.s.value('op_grid', '') or ''
         dt = datetime.datetime.now(datetime.timezone.utc)
         freq_hz = int(getattr(self.panel.vfoa, 'hz', 0) or 0)
         md = self.panel.radio.params.get('MD', '3') if self.panel.radio else '3'
@@ -4266,14 +4453,15 @@ class CWMacros(QWidget):
             ('mode', mode), ('rst_sent', rst_s), ('rst_rcvd', rst_r),
             ('stx', stx), ('srx', nr_rcvd),
             ('name', name), ('qth', qth), ('comment', cmt),
-            ('station_callsign', mycall), ('operator', mycall)])
+            ('station_callsign', mycall), ('operator', mycall),
+            ('my_gridsquare', mygrid)])
         errs = []
         s = self.s
         if s.value('log_udp_enable', 'true') in (True, 'true'):
             try:
                 ident = s.value('log_udp_id', 'k3panel') or 'k3panel'
                 m5 = W.qso_logged(dt, call, '', freq_hz, mode, rst_s, rst_r, '',
-                                  cmt, name, dt, mycall, mycall, '', ident=ident)
+                                  cmt, name, dt, mycall, mycall, mygrid, ident=ident)
                 m12 = W.logged_adif(W.adif_file_text(rec), ident=ident)
                 W.send_udp(s.value('log_udp_host', '127.0.0.1') or '127.0.0.1',
                            int(s.value('log_udp_port', 2237)), m5, m12)
