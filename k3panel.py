@@ -53,11 +53,12 @@ from PyQt6.QtGui import QFont, QIcon, QShortcut, QKeySequence      # noqa: E402
 from PyQt6.QtWidgets import (                                      # noqa: E402
     QApplication, QWidget, QLabel, QLineEdit, QPushButton, QSlider, QProgressBar,
     QGridLayout, QHBoxLayout, QVBoxLayout, QGroupBox, QComboBox, QTabWidget,
-    QSpinBox, QDoubleSpinBox, QMenu, QCheckBox, QDialog, QDialogButtonBox, QScrollArea)
+    QSpinBox, QDoubleSpinBox, QMenu, QCheckBox, QDialog, QDialogButtonBox, QScrollArea,
+    QMessageBox)
 
 # Single source of truth for the app version. The window title shows it, the
 # Server tab shows it, and the build scripts read it from here (see build/).
-__version__ = '1.8.3'
+__version__ = '1.8.4'
 
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
@@ -430,6 +431,7 @@ class K3Radio(QObject):
         self.link = None
         self.params = {}
         self.connected = False
+        self.last_rx = 0.0          # monotonic time of the last CAT reply (link health)
         self.ptt = False
         self._codec = 'L16'                      # applied to the link at connect
         # CAT arbiter: every query is tagged with who asked (the panel, or a
@@ -482,12 +484,14 @@ class K3Radio(QObject):
             return                                   # stale callback from a superseded link
         self.connected = (state == 'connected')
         if state == 'connected':
+            self.last_rx = time.monotonic()
             self.send('K31;')                        # K3 extended mode (fuller CAT responses)
             self.send('AI2;')
             self._request_initial()
         self.sig_state.emit(state, info)
 
     def _on_cat(self, reply):
+        self.last_rx = time.monotonic()
         full = reply if reply.endswith(';') else reply + ';'
         r = full[:-1]
         if not r:
@@ -719,6 +723,11 @@ class K3Radio(QObject):
                 pass
             self.link = None
         self.connected = False
+        # Drop cached CAT state so the NEXT connect re-queries everything from
+        # that radio -- otherwise reconnecting to a different K3 keeps the prior
+        # rig's values (e.g. CW sidetone pitch) because _request_initial skips
+        # params it already has.
+        self.params.clear()
 
 
 class SmoothBar(QProgressBar):
@@ -810,6 +819,8 @@ class K3Panel(QWidget):
         self._mode_a_want = None                   # mode we asked VFO A to be (verify/retry)
         self._mode_a_tries = 0                     # re-assert attempts left if it won't take
         self._resyncing = False                    # guard: Resync in progress (teardown->re-INVITE)
+        self._lost_warned = False                  # a 'connection lost' popup is showing
+        self._lost_box = None
         # Per-mode bandwidth memory ('cw'/'ssb'/'data' -> last Hz), persisted. On a
         # mode change the mode's remembered BW is restored (its default the first
         # time). Applied only once the MD change is CONFIRMED, so the radio's own
@@ -883,6 +894,10 @@ class K3Panel(QWidget):
         self.vox_timer = QTimer(self)              # fast: mic level + VOX decision
         self.vox_timer.timeout.connect(self._vox_tick)
         self.vox_timer.start(50)
+
+        self.watchdog_timer = QTimer(self)         # link health: no CAT replies -> lost
+        self.watchdog_timer.timeout.connect(self._conn_watchdog)
+        self.watchdog_timer.start(1000)
 
         # (No meter-animation timer: PWR/ALC now render on each poll in set_target,
         # so the bars paint ~4x/s instead of 20x/s -- that repaint load on the GUI
@@ -1660,7 +1675,7 @@ class K3Panel(QWidget):
         pl = QVBoxLayout(pg)
         self.bridge_paths = QLabel('(bridge stopped)')
         self.bridge_paths.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.bridge_paths.setStyleSheet('font-family: Menlo, monospace;')
+        self.bridge_paths.setStyleSheet('font-family: Menlo, Consolas, "DejaVu Sans Mono", "Courier New";')
         self.bridge_paths.setWordWrap(True)
         pl.addWidget(self.bridge_paths)
         lay.addWidget(pg)
@@ -1829,14 +1844,14 @@ class K3Panel(QWidget):
         self.op_loc_edit = QLineEdit()
         self.op_loc_edit.setPlaceholderText('location / QTH (your end)')
         self.op_grid_edit = QLineEdit(); self.op_grid_edit.setFixedWidth(90)
-        self.op_grid_edit.setPlaceholderText('grid, e.g. EN91')
+        self.op_grid_edit.setPlaceholderText('grid square, e.g. KI73tu')
         for e in (self.op_call_edit, self.op_loc_edit, self.op_grid_edit):
             e.editingFinished.connect(self._on_identity_edited)
         idbox.setToolTip('Your callsign, location and grid for this station profile. Logged QSOs '
                          'use the active profile\'s call and grid; the CW window\'s My Call follows it.')
         ig.addWidget(QLabel('Call'), 0, 0); ig.addWidget(self.op_call_edit, 0, 1)
         ig.addWidget(QLabel('Location'), 1, 0); ig.addWidget(self.op_loc_edit, 1, 1, 1, 2)
-        ig.addWidget(QLabel('Grid'), 2, 0); ig.addWidget(self.op_grid_edit, 2, 1)
+        ig.addWidget(QLabel('Grid square'), 2, 0); ig.addWidget(self.op_grid_edit, 2, 1)
         lay.addWidget(idbox)
 
         row = QHBoxLayout()
@@ -1881,7 +1896,7 @@ class K3Panel(QWidget):
 
     def _on_identity_edited(self):
         call = self.op_call_edit.text().strip().upper()
-        grid = self.op_grid_edit.text().strip().upper()
+        grid = self.op_grid_edit.text().strip()
         self.op_call_edit.setText(call); self.op_grid_edit.setText(grid)
         self.settings.setValue('op_call', call)
         self.settings.setValue('op_loc', self.op_loc_edit.text().strip())
@@ -1891,6 +1906,78 @@ class K3Panel(QWidget):
         self.settings.sync()
         if call and self.cw_macros is not None:
             self.cw_macros.mycall_edit.setText(call)
+
+    # ---------- per-profile logging (station = host/ports; station x CW = ADIF file) ----------
+    def _live_log_dict(self):
+        s = self.settings
+        return {'udp_enable': s.value('log_udp_enable', 'true'),
+                'udp_host': s.value('log_udp_host', '127.0.0.1'),
+                'udp_port': int(s.value('log_udp_port', 2237)),
+                'udp_id': s.value('log_udp_id', 'k3panel'),
+                'n3_enable': s.value('log_n3fjp_enable', 'false'),
+                'n3_host': s.value('log_n3fjp_host', '127.0.0.1'),
+                'n3_port': int(s.value('log_n3fjp_port', 1100)),
+                'adif_enable': s.value('log_adif_enable', 'true')}
+
+    def _combo_logfile_default(self, station, cw):
+        import os
+        base = f'k3panel_{station}_{cw}'
+        safe = ''.join(c if (c.isalnum() or c in '-_') else '_' for c in base)
+        return os.path.expanduser(f'~/{safe}.adi')
+
+    def _active_station_name(self):
+        return self.profile_combo.currentText().strip() if hasattr(self, 'profile_combo') else ''
+
+    def _apply_station_logging(self, prof):
+        log = prof.get('log') or {}
+        s = self.settings
+        s.setValue('log_udp_enable', log.get('udp_enable', s.value('log_udp_enable', 'true')))
+        s.setValue('log_udp_host', log.get('udp_host', s.value('log_udp_host', '127.0.0.1')))
+        s.setValue('log_udp_port', log.get('udp_port', s.value('log_udp_port', 2237)))
+        s.setValue('log_udp_id', log.get('udp_id', s.value('log_udp_id', 'k3panel')))
+        s.setValue('log_n3fjp_enable', log.get('n3_enable', s.value('log_n3fjp_enable', 'false')))
+        s.setValue('log_n3fjp_host', log.get('n3_host', s.value('log_n3fjp_host', '127.0.0.1')))
+        s.setValue('log_n3fjp_port', log.get('n3_port', s.value('log_n3fjp_port', 1100)))
+        s.setValue('log_adif_enable', log.get('adif_enable', s.value('log_adif_enable', 'true')))
+        s.sync()
+        self._update_presence_timer()
+
+    def _on_cw_profile_changed(self, cw_name):
+        # Called by the CW window when its macro profile changes. Sets the ADIF file
+        # for this (station x CW) combo and remembers it as the station's last CW profile.
+        station = self._active_station_name()
+        if not station:
+            return
+        d = self._load_profiles()
+        prof = d.get(station)
+        if prof is None:
+            return
+        prof['last_cw'] = cw_name
+        files = prof.setdefault('log_files', {})
+        lf = files.get(cw_name)
+        if not lf:
+            lf = self._combo_logfile_default(station, cw_name)
+            files[cw_name] = lf
+        self.settings.setValue('log_adif_path', lf)
+        d[station] = prof
+        self._store_profiles(d)
+        self.settings.sync()
+
+    def _persist_logging_to_active_profile(self, cw_name):
+        # Called after the log-setup dialog saves: store host/ports/enables on the
+        # active station, and the ADIF path on that station's current CW combo.
+        station = self._active_station_name()
+        if not station:
+            return
+        d = self._load_profiles()
+        prof = d.get(station)
+        if prof is None:
+            return
+        prof['log'] = self._live_log_dict()
+        if cw_name:
+            prof.setdefault('log_files', {})[cw_name] = self.settings.value('log_adif_path', '') or ''
+        d[station] = prof
+        self._store_profiles(d)
 
     def _refresh_profile_combo(self, select=None):
         self.profile_combo.blockSignals(True)
@@ -1923,6 +2010,12 @@ class K3Panel(QWidget):
             self._restore_combo(self.out_combo, prof.get('out_dev'))
         if 'in_dev' in prof and hasattr(self, 'in_combo'):
             self._restore_combo(self.in_combo, prof.get('in_dev'))
+        self._apply_station_logging(prof)                 # this station's log host/ports
+        cw = prof.get('last_cw', '') or (self.settings.value('cw_macro_profile', '') or '')
+        if self.cw_macros is not None and cw:
+            self.cw_macros.select_macro_profile(cw)        # swaps macros + sets the combo ADIF
+        elif cw:
+            self._on_cw_profile_changed(cw)
         self.settings.setValue('profile_current', self.profile_combo.currentText().strip())
         self.settings.sync()
         self._update_active_profile_label()
@@ -1933,12 +2026,14 @@ class K3Panel(QWidget):
             self.status.setText('Type a profile name first, then Save.')
             return
         d = self._load_profiles()
-        prof = {'ip': self.ip_edit.text().strip(),
-                'port': self.port_edit.text().strip() or '13000',
-                'pw': self.pw_edit.text()}
+        prof = dict(d.get(name, {}))          # keep last_cw / log / log_files
+        prof['ip'] = self.ip_edit.text().strip()
+        prof['port'] = self.port_edit.text().strip() or '13000'
+        prof['pw'] = self.pw_edit.text()
         prof['call'] = self.op_call_edit.text().strip().upper()
         prof['loc'] = self.op_loc_edit.text().strip()
-        prof['grid'] = self.op_grid_edit.text().strip().upper()
+        prof['grid'] = self.op_grid_edit.text().strip()
+        prof['log'] = self._live_log_dict()   # this station's logging destination
         if hasattr(self, 'codec_box'):
             prof['codec'] = self.codec_box.currentIndex()
         if hasattr(self, 'out_combo'):
@@ -2543,6 +2638,61 @@ class K3Panel(QWidget):
         self._set_connect_text('Connect'); self._set_led('grey')
         self._show_audio_devices()
         self.status.setText('Disconnected.')
+
+    # ---------- link-loss watchdog ----------
+    LOST_WARN_S = 5.0        # no CAT reply for this long -> 'connection lost' popup
+    LOST_DROP_S = 10.0       # ...and this long -> give up and disconnect
+
+    def _conn_watchdog(self):
+        if not self.radio.connected:
+            if self._lost_warned:
+                self._lost_warned = False
+                self._close_lost_box()
+            return
+        gap = time.monotonic() - getattr(self.radio, 'last_rx', 0.0)
+        if gap >= self.LOST_DROP_S:
+            # No response for 10 s: the K3 is unreachable (power/satellite drop).
+            # Drop the link cleanly -- don't try PS0, it can't reach the radio.
+            self._lost_warned = False
+            self._close_lost_box()
+            self._teardown_connection()
+            self.status.setText('Connection lost — no response from the K3 for 10 s. Disconnected.')
+            self._set_led('grey')
+            return
+        if gap >= self.LOST_WARN_S and not self._lost_warned:
+            self._lost_warned = True
+            self._set_led('red')
+            self.status.setText('Connection lost — no data from the K3; trying to recover…')
+            self._show_lost_box()
+        elif gap < self.LOST_WARN_S and self._lost_warned:
+            # Data is flowing again -- recovered before the 10 s drop.
+            self._lost_warned = False
+            self._close_lost_box()
+            self.radio.send('PS;')     # refresh the power LED to the radio's real state
+            self.status.setText('Connection recovered.')
+
+    def _show_lost_box(self):
+        if self._lost_box is not None:
+            return
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle('Connection lost')
+        box.setText('No data from the K3 for 5 seconds.')
+        box.setInformativeText('The link to the radio may have dropped (power or satellite '
+                               'outage). k3panel will keep trying; it disconnects if nothing '
+                               'comes back within 10 seconds. This closes automatically if the '
+                               'connection recovers.')
+        box.setStandardButtons(QMessageBox.StandardButton.Close)
+        box.setModal(False)
+        box.finished.connect(lambda _=0: setattr(self, '_lost_box', None))
+        self._lost_box = box
+        box.show()
+
+    def _close_lost_box(self):
+        if self._lost_box is not None:
+            b = self._lost_box
+            self._lost_box = None
+            b.close()
 
     def _update_vfo_highlight(self):
         tx_vfo = 'B' if self.radio.param('FT') == '1' else 'A'
@@ -3280,6 +3430,7 @@ class K3Panel(QWidget):
         elif base == 'CW' and val.strip().isdigit():
             pitch = int(val.strip()) * 10
             self.cwpitch_lbl.setText(f'{pitch} Hz')
+            self.sidetone_set_pitch(pitch)   # keep the local keyer/Vail sidetone on the radio's pitch
             if self.keyer is not None:              # keep the Vail adapter's sidetone
                 self.keyer.set_pitch(pitch)         # pitch in step with this radio
             self.sidetone_set_pitch(pitch)          # local keyer sidetone tracks CW pitch
@@ -3650,6 +3801,20 @@ class CWMacros(QWidget):
             self.macro_profile = name
             self.s.setValue('cw_macro_profile', name); self.s.sync()
             self._apply_bundle(self.macro_profiles[name])
+            if hasattr(self.panel, '_on_cw_profile_changed'):
+                self.panel._on_cw_profile_changed(name)
+
+    def select_macro_profile(self, name):
+        # Panel calls this when a station profile is selected, to restore the
+        # CW macro profile last used with that station.
+        if name not in self.macro_profiles:
+            return
+        self._refresh_macro_profile_combo(select=name)
+        self.macro_profile = name
+        self.s.setValue('cw_macro_profile', name); self.s.sync()
+        self._apply_bundle(self.macro_profiles[name])
+        if hasattr(self.panel, '_on_cw_profile_changed'):
+            self.panel._on_cw_profile_changed(name)
 
     def _save_macro_profile(self):
         name = self.macro_profile_combo.currentText().strip()
@@ -3661,6 +3826,8 @@ class CWMacros(QWidget):
         self.macro_profile = name
         self.s.setValue('cw_macro_profile', name); self.s.sync()
         self._refresh_macro_profile_combo(select=name)
+        if hasattr(self.panel, '_on_cw_profile_changed'):
+            self.panel._on_cw_profile_changed(name)
         self.panel.status.setText(f'Saved macro profile “{name}”.')
 
     def _delete_macro_profile(self):
@@ -3678,6 +3845,8 @@ class CWMacros(QWidget):
         self.s.setValue('cw_macro_profile', name); self.s.sync()
         self._refresh_macro_profile_combo(select=name)
         self._apply_bundle(self.macro_profiles[name])
+        if hasattr(self.panel, '_on_cw_profile_changed'):
+            self.panel._on_cw_profile_changed(name)
 
     def _tick_utc(self):
         from datetime import datetime, timezone
@@ -3769,7 +3938,7 @@ class CWMacros(QWidget):
         prow.addWidget(pm_save); prow.addWidget(pm_del)
         prow.addStretch(1)
         self.utc_clock = QLabel('--:--:-- UTC')
-        self.utc_clock.setStyleSheet('font-family: monospace; font-weight: bold; color:#2e7d32;')
+        self.utc_clock.setStyleSheet('font-family: Menlo, Consolas, "DejaVu Sans Mono", "Courier New"; font-weight: bold; color:#2e7d32;')
         self.utc_clock.setToolTip('Current UTC — handy for judging the age of DX-cluster / dxsummit spots.')
         prow.addWidget(self.utc_clock)
         lay.addLayout(prow)
@@ -4423,6 +4592,8 @@ class CWMacros(QWidget):
                        os.path.expanduser('~/k3panel_log.adi'))
             s.sync()
             self.panel._update_presence_timer()
+            if hasattr(self.panel, '_persist_logging_to_active_profile'):
+                self.panel._persist_logging_to_active_profile(self.macro_profile)
 
     def _log_qso(self):
         import os, datetime

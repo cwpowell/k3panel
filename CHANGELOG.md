@@ -6,6 +6,32 @@ release candidates tested on the dev branch (1.1rc0). The running version is sho
 in the window title and on the Server tab, and is the single source in `k3panel.py`
 (`__version__`) that the build scripts read.
 
+## [1.8.4] - 2026-12-24
+
+Fixed
+- **CW sidetone pitch now re-read on every connect.** Reconnecting to a different K3 kept
+  the previous rig's cached CAT state, so the sidetone/Vail pitch stayed at the old value
+  (e.g. 540 Hz instead of your 600 Hz). Cached state is cleared on disconnect, so each
+  connect re-queries the radio (CW pitch included) and the local keyer/Vail sidetone
+  retunes to it — no more telnetting a CW; by hand.
+- **“Grid square” field** (station identity) is labelled correctly and now preserves your
+  mixed-case 6-character Maidenhead locator (e.g. KI73tu, EN34nw) instead of upper-casing it.
+- **No more Qt “missing font family ‘Monospace’” startup cost.** The monospace labels now name
+  real font families (Menlo / Consolas / DejaVu Sans Mono / Courier New) instead of the generic
+  alias, avoiding the ~35 ms font-alias scan Qt logged at launch.
+
+Added
+- **Connection-lost watchdog.** If no data arrives from the K3 for 5 s, a 'Connection lost'
+  popup appears and the status warns while k3panel keeps trying; if nothing returns within
+  10 s it disconnects cleanly (no PS0 attempt — the radio is unreachable). The popup closes
+  itself if the link recovers first. Catches remote-site power or satellite outages instead
+  of leaving a dead-looking panel.
+- **Per-profile logging (station x CW).** Station profiles now also store the logging
+  destination (UDP/N3FJP host + ports), so selecting 5H3DX vs NK8O switches host (e.g.
+  100.72.31.23 vs 127.0.0.1) and station id automatically. The ADIF log file is kept per
+  station AND per CW macro profile, so each station/CW combination writes its own log.
+  Selecting a station also restores the CW macro profile last used with it.
+
 ## [1.8.3] - 2026-12-24
 
 Added
