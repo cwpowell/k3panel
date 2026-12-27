@@ -6,6 +6,15 @@ release candidates tested on the dev branch (1.1rc0). The running version is sho
 in the window title and on the Server tab, and is the single source in `k3panel.py`
 (`__version__`) that the build scripts read.
 
+## [Unreleased]
+
+Added
+- **TCI server (Bridge tab).** WSJT-Z, WSJT-X and other programs with a TCI client get CAT,
+  PTT, receive audio and transmit audio over one local connection: no BlackHole, Loopback or
+  VB-Cable, and no change to the Audio tab. Off by default, on port 40002, and reachable
+  only from the same computer. Transmitting stops by itself if the program quits or its audio
+  stalls. See `docs/BRIDGE.md`.
+
 ## [1.8.4] - 2026-12-24
 
 Fixed

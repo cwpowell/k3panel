@@ -34,7 +34,7 @@ Homepage = "https://github.com/cwpowell/k3panel"
 # Flat top-level modules (not a package). These are exactly what k3panel.py
 # imports; the *_probe.py helpers are standalone scripts and are left out.
 [tool.setuptools]
-py-modules = ["k3panel", "rrclink", "catbridge", "vailkeyer", "powermate", "shuttle", "wsjtxlog"]
+py-modules = ["k3panel", "rrclink", "catbridge", "tcibridge", "vailkeyer", "powermate", "shuttle", "wsjtxlog"]
 
 # Read the single source of truth for the version (k3panel.__version__), parsed
 # statically so building the wheel does not need PyQt6 etc. installed.

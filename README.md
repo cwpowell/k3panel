@@ -29,6 +29,8 @@ RemoteRig connection.
 - **Bridge tab**: share the K3's CAT with external programs — **WSJT-X, FreeDV,
   and logging software** — over virtual serial ports (and/or TCP), while the panel
   keeps the single RemoteRig link. See `docs/BRIDGE.md`.
+- **TCI server** (Bridge tab): WSJT-Z / WSJT-X get CAT, PTT and audio over one
+  local connection, with no virtual audio cables.
 
 ## Layout
 
@@ -36,6 +38,7 @@ RemoteRig connection.
 k3panel.py        the Qt application (the control panel)
 rrclink.py        the RemoteRig transport library (SIP + RTP + CAT/CW channels)
 catbridge.py      shares the K3 CAT port with WSJT-X / FreeDV / loggers
+tcibridge.py      TCI server: CAT, PTT and audio for WSJT-Z / WSJT-X
 tools/            packet-capture and digest-probe helpers used while reverse-engineering
 attic/            an earlier, abandoned approach that wrapped the K4-Companion app
 docs/PROTOCOL.md  notes on the RemoteRig RRC-1258 wire protocol

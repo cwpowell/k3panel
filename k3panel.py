@@ -443,6 +443,7 @@ class K3Radio(QObject):
         self._cw_tx_lock = threading.Lock()      # serialize CW macro bursts
         self._cw_text_abort = threading.Event()  # Stop interrupts channel-05 text keying
         self.on_client_reply = None              # callable(origin, reply_str)
+        self.on_rx_tap = None                    # callable(seq, pcm, rate): RX audio for TCI
 
     def _query_key(self, cmd):
         # Returns the match key (the mnemonic) if this command is a query that
@@ -463,6 +464,7 @@ class K3Radio(QObject):
             self.sig_state.emit('error', str(e)); return False
         lk = self.link
         self.link.on_cat = self._on_cat
+        self.link.on_rx_tap = lambda *a: self.on_rx_tap and self.on_rx_tap(*a)
         # Bind the link identity into the callback so a superseded link's late
         # 'closed' (emitted when its thread finally exits) can't clobber the
         # state of a newer link -- important when Resync re-establishes in place.
@@ -805,6 +807,7 @@ class K3Panel(QWidget):
         self.radio = K3Radio()
         self.audio = None
         self.bridge = None                         # CAT bridge (WSJT-X/FreeDV/loggers)
+        self.tci = None                            # TCI server (WSJT-X/WSJT-Z/JTDX)
         self.cw_macros = None                      # CW macros pop-out window
         self.keyer = None                          # MIDI/Vail keyer (vailkeyer.MidiKeyer)
         self._iambic = None                        # software iambic keyer (HaliKey paddle)
@@ -1680,6 +1683,30 @@ class K3Panel(QWidget):
         pl.addWidget(self.bridge_paths)
         lay.addWidget(pg)
 
+        tg = QGroupBox('TCI server (WSJT-X / WSJT-Z / JTDX) — no serial ports or audio cables')
+        tl = QGridLayout(tg)
+        self.tci_btn = QCheckBox('Enable TCI on port')
+        self.tci_btn.setToolTip('Control, receive audio and transmit audio over one connection. '
+                                'Only programs on this computer can connect.')
+        self.tci_port = QSpinBox(); self.tci_port.setRange(1024, 65535); self.tci_port.setValue(40002)
+        self.tci_port.setToolTip('Any free port. K4 Companion uses 40001.')
+        self.tci_level = QSlider(Qt.Orientation.Horizontal)
+        self.tci_level.setRange(1, 100); self.tci_level.setValue(50)
+        self.tci_level.setToolTip('Transmit audio level from the TCI program. Set it, together with '
+                                  "the program's own Pwr slider, for the right ALC on the Radio tab.")
+        self.tci_level_lbl = QLabel('50%')
+        self.tci_status = QLabel('(off)')
+        self.tci_status.setWordWrap(True)
+        self.tci_btn.toggled.connect(self._toggle_tci)
+        self.tci_level.valueChanged.connect(self._on_tci_level)
+        tl.addWidget(self.tci_btn, 0, 0); tl.addWidget(self.tci_port, 0, 1, 1, 2)
+        tl.addWidget(QLabel('TX level'), 1, 0); tl.addWidget(self.tci_level, 1, 1)
+        tl.addWidget(self.tci_level_lbl, 1, 2)
+        tl.addWidget(self.tci_status, 2, 0, 1, 3)
+        lay.addWidget(tg)
+        self._tci_timer = QTimer(self); self._tci_timer.setInterval(1000)
+        self._tci_timer.timeout.connect(self._refresh_tci)
+
         howto = QLabel(
             'In WSJT-X / FreeDV: Rig = "Elecraft K3/K3S", Serial Port = a path '
             'above, PTT = CAT. In your logger: same K3 serial port (use a second '
@@ -1735,6 +1762,65 @@ class K3Panel(QWidget):
         if self.radio.connected and self.bridge is None and self.bridge_auto.isChecked() \
                 and not self.bridge_btn.isChecked():
             self.bridge_btn.setChecked(True)      # triggers _toggle_bridge(True)
+
+    def _toggle_tci(self, on):
+        """Start or stop the TCI server. It outlives connecting and disconnecting
+        the radio, telling its programs which it is."""
+        if not on:
+            self._tci_timer.stop()
+            self.radio.on_rx_tap = None
+            if self.tci is not None:
+                self.tci.stop(); self.tci = None
+            self.tci_port.setEnabled(True)
+            self.tci_status.setText('(off)')
+            return
+        port = self.tci_port.value()
+        try:
+            from tcibridge import TciBridge
+            tci = TciBridge(self.radio, log=self.radio.sig_log.emit)
+            tci.level = self.tci_level.value() / 100.0
+            tci.start(port)
+        except Exception as e:                     # port in use, or no numpy
+            self.tci_btn.blockSignals(True); self.tci_btn.setChecked(False)
+            self.tci_btn.blockSignals(False)
+            self.tci_status.setText(f'Could not start TCI on port {port}: {e}')
+            return
+        self.tci = tci
+        self.radio.on_rx_tap = tci.rx_audio
+        self.tci_port.setEnabled(False)
+        self._tci_timer.start()
+        self._refresh_tci()
+
+    def _refresh_tci(self):
+        if self.tci is None:
+            return
+        n = self.tci.client_count()
+        text = (f'In the program: Rig = "TCI Client RX1", TCI Server = '
+                f'127.0.0.1:{self.tci_port.value()}, PTT = CAT, Mode = Data/Pkt, '
+                f'Use TCI Audio on.  Connected programs: {n}.')
+        if not self.radio.connected:
+            text += '  Radio not connected: connect it before starting the program.'
+        elif self.radio.link is not None and self.radio.link.codec != 'L16':
+            text += '  For the cleanest data signal set the RRC and panel codec to L16.'
+        link = self.radio.link
+        if link is not None and not hasattr(link, 'tx_external'):
+            import rrclink                         # half-updated copy: CAT but no audio
+            text = (f'NO TCI AUDIO: the panel is using an older rrclink.py, from '
+                    f'{os.path.dirname(os.path.abspath(rrclink.__file__))}. '
+                    f'Put the one that came with this k3panel.py there.')
+        elif n:
+            text += {'ok': '  Receive audio: flowing.',
+                     'none': '  Receive audio: asked for, but none is arriving from the radio.',
+                     '': '  Receive audio: the program has not asked for it '
+                         '(Settings > Audio > Use TCI Audio, then restart it).'
+                     }[self.tci.audio_state()]
+        if self.tci_status.text() != text:         # no needless repaints
+            self.tci_status.setText(text)
+
+    def _on_tci_level(self, v):
+        self.tci_level_lbl.setText(f'{v}%')
+        if self.tci is not None:
+            self.tci.level = v / 100.0
 
     def _toggle_bridge(self, on):
         if on:
@@ -2113,6 +2199,9 @@ class K3Panel(QWidget):
             self.tcp_bind.setCurrentIndex(i)
         self.serial_edit.setText(s.value('bridge_serials', '') or '')
         self.bridge_auto.setChecked(s.value('bridge_auto', 'true') in (True, 'true'))
+        self.tci_port.setValue(int(s.value('tci_port', 40002)))
+        self.tci_level.setValue(int(s.value('tci_level', 50)))
+        self.tci_btn.setChecked(s.value('tci_on', 'false') in (True, 'true'))
         # PowerMate knob
         self.op_call_edit.setText(s.value('op_call', '') or '')
         self.op_loc_edit.setText(s.value('op_loc', '') or '')
@@ -2198,6 +2287,9 @@ class K3Panel(QWidget):
         s.setValue('bridge_bind', self.tcp_bind.currentData())
         s.setValue('bridge_serials', self.serial_edit.text())
         s.setValue('bridge_auto', self.bridge_auto.isChecked())
+        s.setValue('tci_on', self.tci_btn.isChecked())
+        s.setValue('tci_port', self.tci_port.value())
+        s.setValue('tci_level', self.tci_level.value())
         s.setValue('vox_thresh', self.vox_thresh.value())
         s.setValue('vox_hang', self.vox_hang.value())
         s.setValue('sw_mic', self.swmic.value())
@@ -2405,7 +2497,10 @@ class K3Panel(QWidget):
         self._restore_tx_for_mode(cls)                     # recall this mode's TX controls (CP off for DATA)
         pref = self.settings.value(f'key_{cls}', 'vox' if cls == 'cw' else 'ptt')
         vox = (pref == 'vox')
-        self._drop_tx()                            # mode changed: start from RX
+        # Mode changed: start from RX. Not when a TCI program is transmitting: it
+        # sets DATA just before it keys, so this report arrives mid-transmission.
+        if not getattr(self.radio.link, 'tx_external', False):
+            self._drop_tx()
         self.send_mode_btn.blockSignals(True)
         self.send_mode_btn.setChecked(vox)
         self.send_mode_btn.blockSignals(False)
@@ -2422,6 +2517,8 @@ class K3Panel(QWidget):
         lvl = getattr(link, 'mic_level', 0) if link else 0
         if hasattr(self, 'miclevel'):
             self.miclevel.setValue(lvl)
+        if getattr(link, 'tx_external', False):    # a TCI program is transmitting
+            return
         voice = self._keying_class() in ('ssb', 'data', 'amfm')
         if not (self.radio.connected and link and self.send_mode_btn.isChecked() and voice):
             if self._vox_keyed:                    # conditions gone: drop any VOX TX
@@ -3604,6 +3701,8 @@ class K3Panel(QWidget):
         self._save_settings()
         self.settings.setValue('win_geom', self.saveGeometry())
         self.settings.sync()
+        if self.tci is not None:
+            self._tci_timer.stop(); self.tci.stop(); self.tci = None
         if self.bridge:
             self.bridge.stop()
         if self.audio:

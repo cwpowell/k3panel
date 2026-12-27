@@ -8,6 +8,42 @@ forwarded to the real radio over RemoteRig, and every reply the radio sends is
 broadcast back to all connected programs — just like a real K3 on a shared serial
 bus with auto-info on.
 
+## TCI — WSJT-Z / WSJT-X without audio cables
+
+A program that has a TCI client needs neither the serial ports nor the virtual
+audio cables below. One local connection carries CAT, PTT and audio both ways.
+
+1. Connect the panel to the radio, with the **L16** codec (Server tab).
+2. On the **Bridge** tab, tick **Enable TCI on port**. The panel remembers it.
+3. In WSJT-Z or WSJT-X, Settings > Radio:
+
+   | Setting | Value |
+   |---|---|
+   | Rig | `TCI Client RX1` |
+   | TCI Server | `127.0.0.1:40002` |
+   | Use TCI Audio | on |
+   | PTT Method | `CAT` |
+   | Mode | `Data/Pkt` |
+   | Split Operation | `None` or `Fake It` |
+   | Poll Interval | 1 s |
+
+4. Into a dummy load, press **Tune** in the program and set the audio with
+   **TX level** on the Bridge tab, and the program's **Pwr** slider for fine
+   steps, until the K3's ALC shows 4 bars and the 5th just flickers. Set output
+   power on the K3, not with the audio.
+
+Notes:
+
+- The K3 is put in DATA A when the program sets its mode.
+- Received audio still plays on the panel's output device. Your microphone, VOX
+  and sidetone are not sent while the program transmits.
+- Transmitting stops if the program quits, its audio stalls for 2 seconds, or
+  you unkey from the panel. The program can't key while you are transmitting.
+- Only programs on the same computer can connect.
+- WSJT-Z 2.0.23 as published doesn't follow the K3 when you turn its dial; a
+  frequency picked in WSJT-Z does reach the K3. The K4 build has that fixed.
+- K4 Companion uses port 40001, so both can run at once.
+
 ## Start the bridge
 
 1. Connect the panel to the radio (Server tab).

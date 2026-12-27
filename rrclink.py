@@ -213,6 +213,8 @@ class RrcLink:
         self.on_cat = lambda cmd: None              # K3 CAT reply text, e.g. "FA00014025000;"
         self.on_panel = lambda msg: None            # raw channel-00 text from the K3
         self.on_rx_audio = lambda seq, pcm: None    # pcm: bytes, 160 x int16 LE
+        self.on_rx_tap = None                       # (seq, pcm, rate): a second listener (TCI)
+        self.tx_external = False                    # transmit audio comes from push_mic(), not the mic
         self.on_state = lambda state, info='': None
         self.on_tx_meter = lambda bars, kind: None  # kind: 'T' (transmit) or 'R' (receive)
 
@@ -660,6 +662,8 @@ class RrcLink:
         # Deliver at the codec's native rate; the player resamples once, cleanly,
         # straight to the sound-card rate (upsampling, so no aliasing).
         self.on_rx_audio(seq, pcm)
+        if self.on_rx_tap is not None:
+            self.on_rx_tap(seq, pcm, c['rate'])
 
     # ---------- main loop ----------
     def start(self):
@@ -1150,7 +1154,7 @@ class AudioIO:
         samples = np.clip(ch.astype(np.float32) * g, -32768, 32767).astype(np.int16)
         peak = int(np.abs(samples.astype(np.int32)).max()) if frames else 0
         self.link.mic_level = min(100, peak * 100 // 32768)
-        if not self.link.ptt:
+        if not self.link.ptt or self.link.tx_external:
             return
         self.link._tx_incb += 1                              # TX diag: callbacks while keyed
         x = samples
