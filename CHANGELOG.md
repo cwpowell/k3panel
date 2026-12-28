@@ -6,7 +6,7 @@ release candidates tested on the dev branch (1.1rc0). The running version is sho
 in the window title and on the Server tab, and is the single source in `k3panel.py`
 (`__version__`) that the build scripts read.
 
-## [Unreleased]
+## [1.9] - 2026-12-27
 
 Added
 - **TCI server (Bridge tab).** WSJT-Z, WSJT-X and other programs with a TCI client get CAT,
