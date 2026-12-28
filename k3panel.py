@@ -1298,6 +1298,8 @@ class K3Panel(QWidget):
         self.pwr_meter.reset(); self.alc_meter.reset()
         self.s_meter.setValue(0); self.s_meter.setFormat('S —')
         self.swr_meter.setValue(0); self.swr_meter.setFormat('SWR —')
+        if self.tci is not None:
+            self.tci.meter = (0.0, 0.0)
 
     def _tx_group(self):
         g = QGroupBox('Transmit')
@@ -3614,6 +3616,8 @@ class K3Panel(QWidget):
             swr = raw / 10.0                                   # SWnnn = SWR in tenths
             self.swr_meter.setValue(max(0, min(40, raw - 10)))
             self.swr_meter.setFormat(f'SWR {swr:.1f}')
+            if self.tci is not None:
+                self.tci.meter = (getattr(self, '_pwr_hold', 0.0), swr)
 
     def _set_combo(self, box, data):
         if data is None:
@@ -3653,6 +3657,8 @@ class K3Panel(QWidget):
                 self.pwr_meter.reset()               # ease PWR/ALC down smoothly to idle
                 self.alc_meter.reset()
                 self.swr_meter.setValue(0); self.swr_meter.setFormat('SWR —')
+                if self.tci is not None:
+                    self.tci.meter = (0.0, 0.0)
             self.radio.send('SM;')
             return
         self._rx_confirm = 0                          # still transmitting

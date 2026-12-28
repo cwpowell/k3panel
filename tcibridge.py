@@ -130,6 +130,8 @@ class TciBridge:
     ASK_TIMEOUT = 0.5                        # an unanswered request is lost by then
     STALL = 2.0                              # no transmit audio for this long: unkey
     MAX_TX = 1900.0                          # longer than FST4W-1800
+    POWER_GAP = 0.15                         # between power changes sent to the K3
+    MAX_POWER = 110                          # watts, the K3's own limit
 
     def __init__(self, radio, log=print):
         self.radio = radio
@@ -141,6 +143,9 @@ class TciBridge:
         self._lock = threading.RLock()
         self._hold = {}                      # key -> (value asked for, until)
         self._tx = None                      # the client transmitting
+        self.meter = (0.0, 0.0)              # watts and SWR while transmitting, from the panel
+        self._power = None                   # RF power asked for, not yet sent
+        self._power_next = 0.0
         self.rx_sent = 0.0                   # when receive audio last went out
         self._tx_audio = False               # ...with its own audio
         self._was_connected = None
@@ -332,17 +337,20 @@ class TciBridge:
         tx = self._tx is not None or p.get('TQ', '')[:1] == '1'
         yes = lambda v: 'true' if v else 'false'
         pc = p.get('PC', '')[:3]
+        watts, swr = self.meter if tx else (0.0, 0.0)
         return [('vfo:0,0', a), ('vfo:0,1', b), ('dds:0', a),
                 ('modulation:0', md), ('split_enable:0', yes(split)),
                 ('trx:0', yes(tx)),
-                ('drive', min(100, int(pc)) if pc.isdigit() else 0)]
+                ('tx_power', f'{watts:.1f}'), ('tx_swr', f'{swr:.1f}'),
+                ] + ([('drive', int(pc))] if pc.isdigit() else [])   # watts, not percent
 
     @staticmethod
     def _line(key, value):
         return f'{key}{"," if ":" in key else ":"}{value};'
 
     def _greet(self, c):
-        for s in ('protocol:k3panel,1.9;', 'device:K3;', 'receive_only:false;',
+        # version 2.0 tells WSJT-Z K4 that "drive" sets the radio's RF power
+        for s in ('protocol:k3panel,2.0;', 'device:K3;', 'receive_only:false;',
                   'trx_count:1;', 'channels_count:2;', 'vfo_limits:100000,54000000;',
                   'if_limits:-24000,24000;',
                   'modulations_list:am,lsb,usb,cw,nfm,digl,digu;',
@@ -383,7 +391,7 @@ class TciBridge:
                 continue
             try:
                 self._command(c, name.lower(), args)
-            except (ValueError, IndexError):
+            except (ValueError, IndexError, OverflowError):
                 self.log(f'TCI: not understood: {cmd.strip()};')
 
     def _command(self, c, name, args):
@@ -435,6 +443,13 @@ class TciBridge:
                     radio.send('FT1;' if want else 'FR0;')
                     radio.send('FT;')
                 self._answer(c, 'split_enable:0', yes(want), asked=want != is_split)
+            elif name == 'drive':            # drive:W; or, ESDR3 style, drive:0,W;
+                if args and radio.connected:
+                    if len(args) > 1 and int(args[0]) != 0:
+                        return
+                    watts = max(0, min(self.MAX_POWER, int(float(args[-1]))))
+                    self._power = watts      # the engine sends it, a slider moves fast
+                    self._answer(c, 'drive', watts, asked=True)
             elif name == 'audio_samplerate':
                 rate = int(args[0])
                 if rate in RATES and rate != c.rate:
@@ -617,6 +632,14 @@ class TciBridge:
                             self._ask(c, link, now)
                 if stop:
                     self._end_tx(stop)
+                with self._lock:
+                    if self._power is not None and now >= self._power_next:
+                        watts, self._power = self._power, None
+                        self._power_next = now + self.POWER_GAP
+                        if self.radio.connected:
+                            # PC; asks what the K3 made of it: a K3/10 stops at 12 W
+                            self.radio.send(f'PC{watts:03d};')
+                            self.radio.send('PC;')
                 if now >= next_tell:
                     next_tell = now + 0.05
                     connected = bool(self.radio.connected)

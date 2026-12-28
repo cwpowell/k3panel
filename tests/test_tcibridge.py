@@ -173,6 +173,34 @@ class Tci(unittest.TestCase):
         self.radio.params['MD'] = '6'
         self.assertTrue(until(lambda: self.radio.link.ptt, 0.1))
 
+    def test_power(self):
+        self.assertIn('drive:50;', self.c.texts)      # the K3's setting, in watts
+        self.c.text('drive:30;')
+        self.assertTrue(until(lambda: 'PC030;' in self.radio.sent))
+        self.assertIn('drive:30;', self.c.texts)
+        self.radio.params['PC'] = '030'; time.sleep(0.2); self.c.texts.clear()
+        self.radio.params['PC'] = '085'               # turned at the radio
+        self.assertTrue(until(lambda: 'drive:85;' in self.c.texts, 1))
+
+    def test_power_drag_and_limits(self):
+        for w in range(1, 100): self.c.text(f'drive:{w};')
+        self.c.text('drive:0,900;'); self.c.text('drive:1,5;'); self.c.text('drive:inf;'); self.c.text('drive:x;')
+        self.assertTrue(until(lambda: 'PC110;' in self.radio.sent)); time.sleep(0.4)
+        sets = [s for s in self.radio.sent if s.startswith('PC') and s != 'PC;']
+        self.assertEqual(sets[-1], 'PC110;'); self.assertLess(len(sets), 5)
+
+    def test_power_the_radio_refuses(self):
+        self.c.text('drive:80;'); self.radio.params['PC'] = '012'; self.c.texts.clear()
+        self.assertTrue(until(lambda: 'drive:12;' in self.c.texts, 3))
+
+    def test_swr_only_while_transmitting(self):
+        self.tci.meter = (50.0, 1.35); time.sleep(0.2)
+        self.assertNotIn('tx_swr:1.4;', self.c.texts)
+        self.key(); self.tci.meter = (50.0, 1.6)
+        self.assertTrue(until(lambda: 'tx_swr:1.6;' in self.c.texts and 'tx_power:50.0;' in self.c.texts))
+        self.c.texts.clear(); self.c.text('trx:0,false;')
+        self.assertTrue(until(lambda: 'tx_swr:0.0;' in self.c.texts))
+
     def test_unkeys_if_program_dies(self):
         self.key(); self.c.s.shutdown(socket.SHUT_RDWR)
         self.assertTrue(until(lambda: not self.radio.link.ptt, 1))

@@ -32,6 +32,11 @@ audio cables below. One local connection carries CAT, PTT and audio both ways.
    steps, until the K3's ALC shows 4 bars and the 5th just flickers. Set output
    power on the K3, not with the audio.
 
+   In the K4 build of WSJT-Z the **Pwr** slider is the K3's power control
+   instead, in watts, and moves with the K3's knob and the panel's PWR slider.
+   Its status bar shows SWR while transmitting, if the panel's **Mtr** is on Auto
+   or PWR.
+
 Notes:
 
 - The K3 is put in DATA A when the program sets its mode.

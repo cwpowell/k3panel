@@ -14,6 +14,8 @@ Added
   VB-Cable, and no change to the Audio tab. Off by default, on port 40002, and reachable
   only from the same computer. Transmitting stops by itself if the program quits or its audio
   stalls. See `docs/BRIDGE.md`.
+- **K3 power and SWR over TCI.** A TCI program can set the K3's RF power and see SWR while
+  transmitting. In the K4 build of WSJT-Z, the Pwr slider now sets the K3's watts.
 
 ## [1.8.4] - 2026-12-24
 
