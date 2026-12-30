@@ -6,6 +6,29 @@ release candidates tested on the dev branch (1.1rc0). The running version is sho
 in the window title and on the Server tab, and is the single source in `k3panel.py`
 (`__version__`) that the build scripts read.
 
+## [1.11] - 2026-12-30
+
+Fixed
+- **Distortion on loud signals and at higher volume in local playback.** A strong signal, or
+  advancing the volume past unity, hard-clipped the audio. A soft limiter now compresses peaks
+  gracefully instead, the way the RemoteRig box's analog output does, so boosting stays clean.
+  (Audio that arrives already clipped from the radio -- e.g. the radio's AF gain set too high into
+  the RemoteRig encoder -- still can't be recovered downstream: keep AF just below where it
+  distorts, and use Volume to set listening level.)
+
+Changed
+- **Local playback Volume is now a 0-10 control, 2 dB per step** (0 = off, 5 = unity, 10 = +10 dB),
+  with a dB readout and tick marks, replacing the old 0-150% linear slider. Equal slider movement
+  now gives an equal change in loudness, and the useful range is far easier to set precisely.
+  Digital volume scales signal and noise together, so it sets listening level, not signal-to-noise
+  -- the radio's AF gain is the lever for a genuinely louder, cleaner signal.
+
+Added
+- **Volume is mirrored on the Radio tab, above AF/RF,** so the radio's AF gain and the local
+  playback volume sit together where you operate. Tooltips spell out the difference: AF sets the
+  *remote radio's* gain into the RemoteRig encoder (too high clips the stream at the source), while
+  Volume affects only *local* playback and never touches the radio.
+
 ## [1.10] - 2026-12-29
 
 Added

@@ -58,7 +58,7 @@ from PyQt6.QtWidgets import (                                      # noqa: E402
 
 # Single source of truth for the app version. The window title shows it, the
 # Server tab shows it, and the build scripts read it from here (see build/).
-__version__ = '1.10'
+__version__ = '1.11'
 
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
@@ -1253,8 +1253,24 @@ class K3Panel(QWidget):
         self.af.sliderReleased.connect(lambda: self.radio.send(f'AG{self.af.value():03d};'))
         self.rf = QSlider(Qt.Orientation.Horizontal); self.rf.setRange(0, 250)
         self.rf.sliderReleased.connect(lambda: self.radio.send(f'RG{self.rf.value():03d};'))
-        grid.addWidget(QLabel('AF'), 2, 0); grid.addWidget(self.af, 2, 1)
-        grid.addWidget(QLabel('RF'), 3, 0); grid.addWidget(self.rf, 3, 1)
+        self.af.setToolTip('Radio AF gain (AG) at the REMOTE K3 -- sets the audio level '
+                           'into the RemoteRig encoder. Too high overdrives/clips the stream '
+                           'at the source (no local control can undo that); keep it moderate '
+                           '(~50%) and use Volume below to set your listening level.')
+        grid.addWidget(QLabel('AF'), 3, 0); grid.addWidget(self.af, 3, 1)
+        grid.addWidget(QLabel('RF'), 4, 0); grid.addWidget(self.rf, 4, 1)
+        # Local playback volume, mirrored from the Audio tab, so AF (radio-side)
+        # and Volume (local) sit together where you operate. Soft-limited, so
+        # boosting here is clean. Kept in step with the Audio-tab slider.
+        self.vol_r = QSlider(Qt.Orientation.Horizontal); self.vol_r.setRange(0, 10)
+        self.vol_r.setSingleStep(1); self.vol_r.setPageStep(1)
+        self.vol_r.setTickInterval(1); self.vol_r.setTickPosition(QSlider.TickPosition.TicksBelow)
+        self.vol_r.setToolTip('LOCAL playback level only -- does not touch the radio. '
+                              '0 = off, 5 = unity (0 dB), 10 = max (+10 dB); 2 dB per step.')
+        self.vol_lbl_r = QLabel('0 dB')
+        self.vol_r.valueChanged.connect(self._on_volume)
+        self.vol_r.setValue(self.VOL_DEFAULT)
+        grid.addWidget(QLabel('Vol'), 2, 0); grid.addWidget(self.vol_r, 2, 1); grid.addWidget(self.vol_lbl_r, 2, 2)
         # RX front end: preamp (PA) and 10 dB attenuator (RA)
         self.pre_btn = QPushButton('Preamp'); self.pre_btn.setCheckable(True)
         self.pre_btn.setToolTip('RX preamplifier on/off (PA).')
@@ -1285,7 +1301,7 @@ class K3Panel(QWidget):
         frow.addWidget(self.pre_btn); frow.addWidget(self.att_btn)
         frow.addWidget(QLabel('Mtr')); frow.addWidget(self.meter_src)
         frow.addStretch(1); frow.addWidget(self.ptt_btn)
-        grid.addLayout(frow, 4, 0, 1, 2)
+        grid.addLayout(frow, 5, 0, 1, 2)
         return g
 
     def _on_meter_src(self):
@@ -1611,8 +1627,13 @@ class K3Panel(QWidget):
 
         vol = QGroupBox('Local playback (independent of the radio AF gain)')
         vg = QGridLayout(vol)
-        self.vol = QSlider(Qt.Orientation.Horizontal); self.vol.setRange(0, 150); self.vol.setValue(100)
-        self.vol_lbl = QLabel('100%')
+        self.vol = QSlider(Qt.Orientation.Horizontal); self.vol.setRange(0, 10); self.vol.setValue(self.VOL_DEFAULT)
+        self.vol.setSingleStep(1); self.vol.setPageStep(1)
+        self.vol.setTickInterval(1); self.vol.setTickPosition(QSlider.TickPosition.TicksBelow)
+        self.vol_lbl = QLabel('0 dB')
+        self.vol.setToolTip('LOCAL playback level only -- does not touch the radio. '
+                            '0 = off, 5 = unity (0 dB), 10 = max (+10 dB); 2 dB per step. '
+                            'Mirrored on the Radio tab.')
         self.vol.valueChanged.connect(self._on_volume)
         self.mute_btn = QPushButton('Mute'); self.mute_btn.setCheckable(True)
         self.mute_btn.setToolTip('Silence local playback only — the radio keeps receiving.')
@@ -2192,7 +2213,8 @@ class K3Panel(QWidget):
         # Restore audio devices by NAME (indices can shuffle between runs).
         self._restore_combo_by_name(self.out_combo, s.value('out_device_name', ''))
         self._restore_combo_by_name(self.in_combo, s.value('in_device_name', ''))
-        self.vol.setValue(int(s.value('volume', 100)))
+        _vol = int(s.value('volume', self.VOL_DEFAULT))
+        self.vol.setValue(_vol if 0 <= _vol <= 10 else self.VOL_DEFAULT)   # ignore out-of-range legacy values
         self.mute_btn.setChecked(s.value('muted', 'false') in (True, 'true'))
         self.jitter_spin.setValue(int(s.value('jitter_ms', 60)))
         try:
@@ -2736,10 +2758,47 @@ class K3Panel(QWidget):
         self.radio.send('IS 9999;')
         QTimer.singleShot(300, lambda: self.radio.send('IS;'))   # read back the new center
 
+    # Volume is a 0-10 step control: 0 = off, 5 = unity (0 dB), 10 = +10 dB
+    # (max). 2 dB per step. Digital gain scales signal AND noise together, so
+    # it sets listening level, not SNR -- for a louder, cleaner signal raise the
+    # radio AF (just below where it distorts) rather than boosting here. Peaks
+    # are soft-limited downstream.
+    VOL_UNITY_STEP = 5      # slider step that gives unity gain (0 dB)
+    VOL_DB_PER_STEP = 2     # dB change per slider step
+    VOL_DEFAULT = 5         # default listening level (+2 dB)
+
+    @classmethod
+    def _vol_to_gain(cls, v):
+        if v <= 0:
+            return 0.0
+        return 10.0 ** (((v - cls.VOL_UNITY_STEP) * cls.VOL_DB_PER_STEP) / 20.0)
+
+    @classmethod
+    def _vol_db(cls, v):
+        return (v - cls.VOL_UNITY_STEP) * cls.VOL_DB_PER_STEP
+
     def _on_volume(self, v):
-        self.vol_lbl.setText(f'{v}%')
-        if self.audio:
-            self.audio.play_gain = v / 100.0
+        # Keep the Audio-tab and Radio-tab volume sliders in step (guarded so
+        # the mutual updates don't recurse).
+        if getattr(self, '_vol_syncing', False):
+            return
+        self._vol_syncing = True
+        try:
+            for sl in (getattr(self, 'vol', None), getattr(self, 'vol_r', None)):
+                if sl is not None and sl.value() != v:
+                    sl.setValue(v)
+        finally:
+            self._vol_syncing = False
+        if v <= 0:
+            txt = 'off'
+        else:
+            d = self._vol_db(v)
+            txt = '0 dB' if d == 0 else f'{d:+d} dB'
+        for lbl in (getattr(self, 'vol_lbl', None), getattr(self, 'vol_lbl_r', None)):
+            if lbl is not None:
+                lbl.setText(txt)
+        if getattr(self, 'audio', None):
+            self.audio.play_gain = self._vol_to_gain(v)
 
     def _on_mute(self, on):
         self.mute_btn.setText('Muted' if on else 'Mute')
@@ -3283,7 +3342,7 @@ class K3Panel(QWidget):
                 # give audio, just without the latency hint
                 self.audio = AudioIO(self.radio.link, **kw)
                 self.status.setText('Audio on — update rrclink.py for latency control.')
-            self.audio.play_gain = self.vol.value() / 100.0
+            self.audio.play_gain = self._vol_to_gain(self.vol.value())
             self.audio.muted = self.mute_btn.isChecked()
             # fresh audio stream = fresh (un-calibrated) NR; sync the UI
             if hasattr(self, 'nr_chk') and hasattr(self.audio, 'nr'):

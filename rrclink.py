@@ -1108,7 +1108,19 @@ class AudioIO:
             outdata[:, 0] = 0
             return
         if self.play_gain != 1.0:
-            x = np.clip(x.astype(np.float32) * self.play_gain, -32768, 32767).astype(np.int16)
+            y = x.astype(np.float32) * self.play_gain
+            # Soft limiter: transparent below the knee, then smoothly compresses
+            # peaks instead of hard-clipping them. Boosting (gain > 1) or a loud
+            # signal now rounds off gracefully -- like analog gear saturating --
+            # rather than clipping, which was the audible distortion. Normal and
+            # quiet audio passes through untouched.
+            knee = 0.92 * 32767.0
+            a = np.abs(y)
+            over = a > knee
+            if over.any():
+                a[over] = knee + (32767.0 - knee) * np.tanh((a[over] - knee) / (32767.0 - knee))
+                y = np.sign(y) * a
+            x = np.clip(y, -32768, 32767).astype(np.int16)   # safety net; tanh already bounds it
         outdata[:, 0] = x
 
     def _resample_mic(self, x):
