@@ -58,7 +58,7 @@ from PyQt6.QtWidgets import (                                      # noqa: E402
 
 # Single source of truth for the app version. The window title shows it, the
 # Server tab shows it, and the build scripts read it from here (see build/).
-__version__ = '1.9'
+__version__ = '1.10'
 
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
@@ -542,6 +542,12 @@ class K3Radio(QObject):
             return
         c = cmd if cmd.endswith(';') else cmd + ';'
         now = time.monotonic()
+        # The K3 doesn't report a frequency set by command (AI2 is for its front
+        # panel), so note it here: TCI programs go by params, and would be left on
+        # the old frequency when the panel tunes.
+        for part in c.split(';'):
+            if part[:2] in ('FA', 'FB') and len(part) == 13 and part[2:].isdigit():
+                self.params[part[:2]] = part[2:]
         with self._send_lock:
             key = self._query_key(c)
             if key:
@@ -816,7 +822,9 @@ class K3Panel(QWidget):
         self._sidetone_level = 0.0
         self._sidetone_hz = 600
         self.spot = None                           # local zero-beat Spot tone
-        self._saved_ml = None                      # K3 monitor level saved while muted
+        self._saved_ml = None                      # K3 CW sidetone level saved while muted
+        self._ml_class = None                      # mode class the monitor was last set up for
+        self._ml_due = None                        # for CW, once in it: 'mute', or a level to restore
         self._shutting_down = False                # app close vs. CW-window close
         self._cur_mode_class = None                # 'cw'/'ssb'/'data'/'amfm' for keying
         self._mode_a_want = None                   # mode we asked VFO A to be (verify/retry)
@@ -1428,7 +1436,8 @@ class K3Panel(QWidget):
         self.ml = QSlider(Qt.Orientation.Horizontal); self.ml.setRange(0, 60)
         self.ml_lbl = QLabel('—')
         self.ml.valueChanged.connect(lambda v: self.ml_lbl.setText(str(v)))
-        self.ml.sliderReleased.connect(lambda: self.radio.send(f'ML{self.ml.value():03d};'))
+        self.ml.setToolTip(self.ML_TIP)
+        self.ml.sliderReleased.connect(lambda: self.set_monitor(self.ml.value()))
         sg.addWidget(QLabel('Level (ML)'), 0, 0); sg.addWidget(self.ml, 0, 1); sg.addWidget(self.ml_lbl, 0, 2)
         lay.addWidget(st)
         lay.addStretch(1)
@@ -2564,6 +2573,32 @@ class K3Panel(QWidget):
         if cls:
             self.settings.setValue(f'{key}_{cls}', int(value)); self.settings.sync()
 
+    ML_TIP = ("The K3's monitor in the mode it is in: the sidetone in CW, your own transmit audio in "
+              "SSB, DATA, AM and FM. Outside CW it starts at 0 each time you connect or change to "
+              "another kind of mode; turn it up here to listen to yourself.")
+
+    def set_monitor(self, level):
+        """Set the K3's monitor level for the mode it is in, and read it back."""
+        self.radio.send(f'ML{int(level):03d};')
+        self.radio.send('ML;')
+
+    def _monitor_for_mode(self, cls):
+        """The K3 keeps ML for each kind of mode. In CW it is the sidetone, and is left
+        as the operator has it. In the others it is the transmit audio coming back
+        over the link, which a program listening to the K3 takes for a received
+        signal, so it starts at 0. Called only once the radio has CONFIRMED its mode:
+        sent any earlier, the 0 would land on the mode being left."""
+        if cls is None or cls == self._ml_class:
+            return                                 # the operator may have turned it up
+        self._ml_class = cls
+        if cls != 'cw':
+            self.set_monitor(0)
+        elif isinstance(self._ml_due, int):
+            due, self._ml_due = self._ml_due, None
+            self.set_monitor(due)
+        else:
+            self.radio.send('ML;')                 # show the sidetone level (see on_param)
+
     def _persist_tx_for_mode(self, cls):
         """Snapshot the TX controls as they stand now under the mode class we are
         LEAVING, so returning to that mode restores what was showing."""
@@ -3440,6 +3475,9 @@ class K3Panel(QWidget):
             self.radio.send(f'KS{self._cw_wpm:03d};')      # restore last keyer speed
             self.radio.set_cw_wpm(self._cw_wpm)            # seed the channel-05 keying speed
             self.radio.set_cw_key_delay(self._cw_key_delay)  # seed the keying jitter buffer
+            # The monitor is set up afresh for the mode this radio is in.
+            self._ml_class = self._ml_due = None
+            self.radio.send('MD;')
             # re-apply the sidetone mute if a keyer is active and the radio sidetone
             # is NOT wanted (checkbox unchecked = mute the K3's laggy monitor)
             if (self.keyer is not None and self.cw_macros is not None
@@ -3453,6 +3491,7 @@ class K3Panel(QWidget):
             self._set_connect_text('Connect'); self._set_led('grey')
             self.status.setText(f'{state}: {info}' if info else state.title())
             self._saved_ml = None                          # radio gone; re-mute on reconnect
+            self._ml_class = self._ml_due = None
 
     def on_param(self, base, val):
         if base == 'FA':
@@ -3477,6 +3516,7 @@ class K3Panel(QWidget):
                 self._mode_a_want = None           # confirmed
             self._set_combo(self.mode_box, int(val) if val.isdigit() else None)
             self._apply_keying_for_mode()          # CW -> VOX, SSB -> PTT, etc.
+            self._monitor_for_mode(self._mode_class(int(val)) if val.isdigit() else None)
             # Mode is now settled (confirmed or given up) -- apply its bandwidth and
             # center. Guarded, so an unsolicited MD from the rig does nothing here.
             self._settle_a_mode()
@@ -3538,6 +3578,8 @@ class K3Panel(QWidget):
             self.ml_lbl.setText(str(int(val)))
             if self.cw_macros is not None:
                 self.cw_macros.set_sidetone(int(val))
+            if self._ml_due == 'mute' and self._ml_class == 'cw' and self.cw_macros is not None:
+                self.cw_macros._mute_remote()      # asked for while in another mode
         elif base == 'AP':
             if self.cw_macros is not None:
                 self.cw_macros.set_apf(val == '1')
@@ -4143,7 +4185,8 @@ class CWMacros(QWidget):
         self.ml = QSlider(Qt.Orientation.Horizontal); self.ml.setRange(0, 60)
         self.ml_lbl = QLabel('—')
         self.ml.valueChanged.connect(lambda v: self.ml_lbl.setText(str(v)))
-        self.ml.sliderReleased.connect(lambda: self.panel.radio.send(f'ML{self.ml.value():03d};'))
+        self.ml.setToolTip(self.panel.ML_TIP)
+        self.ml.sliderReleased.connect(lambda: self.panel.set_monitor(self.ml.value()))
         sg.addWidget(QLabel('Level (ML)'), 0, 0); sg.addWidget(self.ml, 0, 1); sg.addWidget(self.ml_lbl, 0, 2)
         lay.addWidget(st)
 
@@ -4514,6 +4557,10 @@ class CWMacros(QWidget):
         r = self.panel.radio
         if not r.connected or self.panel._saved_ml is not None:
             return
+        if self.panel._ml_class != 'cw':
+            self.panel._ml_due = 'mute'            # ML is another mode's level just now
+            return
+        self.panel._ml_due = None
         try:
             self.panel._saved_ml = int(r.params.get('ML', str(self.ml.value())))
         except (ValueError, AttributeError):
@@ -4522,10 +4569,15 @@ class CWMacros(QWidget):
 
     def _unmute_remote(self):
         r = self.panel.radio
+        if self.panel._ml_due == 'mute':
+            self.panel._ml_due = None
         if self.panel._saved_ml is None:
             return
         if r.connected:
-            r.send(f'ML{self.panel._saved_ml:03d};')
+            if self.panel._ml_class == 'cw':
+                r.send(f'ML{self.panel._saved_ml:03d};')
+            else:                                  # not into SSB's or DATA's monitor
+                self.panel._ml_due = self.panel._saved_ml
         self.panel._saved_ml = None
 
     # Morse table for the keying self-test (Test Key).

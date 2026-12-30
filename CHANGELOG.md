@@ -6,6 +6,28 @@ release candidates tested on the dev branch (1.1rc0). The running version is sho
 in the window title and on the Server tab, and is the single source in `k3panel.py`
 (`__version__`) that the build scripts read.
 
+## [1.10] - 2026-12-29
+
+Added
+- **Receive bandwidth over TCI** (`rx_filter_band`), in SSB and DATA. A program can ask for the
+  K3's bandwidth and its center, and set them: FreeDV sets its own while its modem runs and then
+  puts yours back. Programs that don't ask see no difference.
+
+Changed
+- **The K3's monitor starts at 0 in SSB, DATA, AM and FM.** Turned up, it sends your own
+  transmit audio back over the link, and a program listening to the K3 (FreeDV, for one)
+  decodes it as if it were received. It is set to 0 each time you connect or change to
+  another kind of mode. The Level (ML) slider still turns it up, for a test, and it then
+  stays up until you do either. The CW sidetone level is left alone.
+
+Fixed
+- **TCI programs didn't follow when you tuned from the panel.** They kept showing the old
+  frequency, and going back to that frequency from the program (FreeDV, WSJT-Z) then did
+  nothing. The K3 doesn't report a frequency it was sent by computer, so the panel now notes it.
+- **The CW sidetone level could end up on the SSB or DATA monitor.** With a keyer in use and
+  "Radio sidetone" unticked, the panel saves the CW level and restores it later, but it did so
+  in whatever mode the K3 was in by then. It now waits until the K3 is back in CW.
+
 ## [1.9] - 2026-12-27
 
 Added

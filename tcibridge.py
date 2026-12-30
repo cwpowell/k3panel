@@ -344,6 +344,16 @@ class TciBridge:
                 ('tx_power', f'{watts:.1f}'), ('tx_swr', f'{swr:.1f}'),
                 ] + ([('drive', int(pc))] if pc.isdigit() else [])   # watts, not percent
 
+    def _band(self):
+        """The receive filter's lowest and highest audio frequency, or None."""
+        bw = self.radio.params.get('BW', '').strip()
+        center = self.radio.params.get('IS', '').strip()
+        if not bw.isdigit() or not int(bw):
+            return None
+        center = int(center) if center.isdigit() and int(center) < 9000 else 1500
+        low = center - int(bw) * 5           # BW is in tens of Hz
+        return low, low + int(bw) * 10
+
     @staticmethod
     def _line(key, value):
         return f'{key}{"," if ":" in key else ":"}{value};'
@@ -430,6 +440,24 @@ class TciBridge:
                     self._answer(c, 'modulation:0', args[1].lower(), asked=str(code) != now)
                 else:
                     self._answer(c, 'modulation:0', K3_TO_TCI.get(now, 'usb'))
+            elif name == 'rx_filter_band':   # rx_filter_band:0; asks, ...:0,low,high; sets
+                if int(args[0]) != 0:
+                    return
+                band = self._band()
+                if len(args) > 2 and radio.connected and radio.params.get('MD', '')[:1] in tuple('1269'):
+                    low, high = int(float(args[1])), int(float(args[2]))
+                    if low + high < 0:       # lower sideband, as some programs give it
+                        low, high = -high, -low
+                    width, center = high - low, (low + high) // 2
+                    if 50 <= width <= 4000 and 0 <= center <= 4000:
+                        radio.send(f'BW{width // 10:04d};')
+                        radio.send(f'IS {center:04d};')
+                        band = low, high
+                if radio.connected:          # what it is by the next question
+                    radio.send('BW;')
+                    radio.send('IS;')
+                if band:
+                    c.text(f'rx_filter_band:0,{band[0]},{band[1]};')
             elif name == 'split_enable':
                 if len(args) < 2 or int(args[0]) != 0:
                     return

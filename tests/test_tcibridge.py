@@ -136,6 +136,22 @@ class Tci(unittest.TestCase):
         self.radio.params['FT'] = '1'
         self.c.text('split_enable:0,false;'); self.assertTrue(until(lambda: 'FR0;' in self.radio.sent))
 
+    def test_bandwidth(self):
+        band = lambda: [t for t in self.c.texts if t.startswith('rx_filter_band')]
+        self.c.text('rx_filter_band:0;rx_enable:0,true;')
+        self.assertTrue(until(lambda: self.c.texts.count('rx_enable:0,true;') == 2))
+        self.assertEqual(band(), [])         # not known yet: the K3 is asked
+        self.assertIn('BW;', self.radio.sent); self.assertIn('IS;', self.radio.sent)
+        self.radio.params.update(BW='0400', IS=' 2000')
+        self.c.text('rx_filter_band:0;')
+        self.assertTrue(until(lambda: band() == ['rx_filter_band:0,0,4000;']))
+        self.c.text('rx_filter_band:0,100,2900;')
+        self.assertTrue(until(lambda: 'BW0280;' in self.radio.sent and 'IS 1500;' in self.radio.sent))
+        self.assertTrue(until(lambda: band()[-1] == 'rx_filter_band:0,100,2900;'))
+        self.radio.sent.clear(); self.radio.params['MD'] = '3'     # CW has its own
+        self.c.text('rx_filter_band:0,100,2900;')
+        self.assertTrue(until(lambda: 'BW;' in self.radio.sent)); self.assertNotIn('BW0280;', self.radio.sent)
+
     def test_receive_order_and_loss(self):
         self.c.text('audio_start:0;'); self.assertTrue(until(lambda: 'audio_start:0;' in self.c.texts))
         pcm = lambda n: (3000 * np.sin(2 * np.pi * 1000 * (np.arange(160) + 160 * n) / 8000)).astype('<i2').tobytes()
