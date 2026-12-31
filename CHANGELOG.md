@@ -6,13 +6,18 @@ release candidates tested on the dev branch (1.1rc0). The running version is sho
 in the window title and on the Server tab, and is the single source in `k3panel.py`
 (`__version__`) that the build scripts read.
 
-## [Unreleased]
+## [1.12] - 2026-12-31
 
 Fixed
 - **A band change from a TCI program left the panel on the old band.** The K3 changes band when it
   gets a frequency there, and brings back the mode and filter last used on it, but doesn't report
   any of that. The panel now asks for the band, mode and filter after such a change, so the Band
   box follows and the program can put its own mode and bandwidth back.
+
+Changed
+- **`tcibridge.py` is now `k3tci.py`.** FT-991A Companion had a file of the same name, and with both
+  programs copied into one folder, one overwrote the other and TCI wouldn't start. If you run
+  k3panel from copied files, copy `k3tci.py` and delete the old `tcibridge.py`.
 
 ## [1.11] - 2026-12-30
 

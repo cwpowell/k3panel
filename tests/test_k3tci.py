@@ -1,4 +1,4 @@
-"""Tests for tcibridge.py with a stand-in radio and a raw WebSocket client.
+"""Tests for k3tci.py with a stand-in radio and a raw WebSocket client.
 Run from the repo:  python3 -m unittest discover -s tests
 No radio, sound card or Qt needed."""
 import os, queue, socket, struct, sys, threading, time, unittest
@@ -6,7 +6,7 @@ import os, queue, socket, struct, sys, threading, time, unittest
 import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
-from tcibridge import TciBridge, Resampler  # noqa: E402
+from k3tci import TciBridge, Resampler  # noqa: E402
 
 
 class Link:

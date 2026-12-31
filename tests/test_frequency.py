@@ -10,7 +10,7 @@ try:
 except ImportError:
     raise unittest.SkipTest('PyQt6 is not installed')
 import k3panel  # noqa: E402
-from tcibridge import TciBridge  # noqa: E402
+from k3tci import TciBridge  # noqa: E402
 
 
 class Link:

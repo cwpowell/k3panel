@@ -58,7 +58,7 @@ from PyQt6.QtWidgets import (                                      # noqa: E402
 
 # Single source of truth for the app version. The window title shows it, the
 # Server tab shows it, and the build scripts read it from here (see build/).
-__version__ = '1.11'
+__version__ = '1.12'
 
 
 # ---- K3 command facts (Programmer's Reference F6/G5) -------------------------
@@ -1808,7 +1808,7 @@ class K3Panel(QWidget):
             return
         port = self.tci_port.value()
         try:
-            from tcibridge import TciBridge
+            from k3tci import TciBridge
             tci = TciBridge(self.radio, log=self.radio.sig_log.emit)
             tci.level = self.tci_level.value() / 100.0
             tci.start(port)

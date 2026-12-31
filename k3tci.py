@@ -7,7 +7,7 @@
 # Foundation, either version 3 of the License, or (at your option) any later
 # version. See the LICENSE file or <https://www.gnu.org/licenses/>.
 """
-tcibridge.py - a TCI server, so WSJT-X, WSJT-Z, JTDX and other digital-mode
+k3tci.py - a TCI server, so WSJT-X, WSJT-Z, JTDX and other digital-mode
 programs can use the K3 with no virtual serial port and no virtual audio cable.
 
 TCI is Expert Electronics' Transceiver Control Interface: one WebSocket that
