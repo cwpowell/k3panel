@@ -128,6 +128,15 @@ class Tci(unittest.TestCase):
         self.c.texts.clear(); self.c.text('vfo:0,0,7074000;')
         self.assertTrue(until(lambda: 'vfo:0,0,14074000;' in self.c.texts, 4))
 
+    def test_band_change_is_looked_into(self):
+        self.radio.sent.clear(); self.c.text('vfo:0,0,7074000;')
+        self.assertTrue(until(lambda: self.radio.sent.count('BN;') == 2, 3))
+        self.assertEqual(self.radio.sent[0], 'FA00007074000;')
+        self.assertTrue({'MD;', 'BW;', 'IS;'} <= set(self.radio.sent))
+        self.radio.params['FA'] = '00007074000'
+        self.radio.sent.clear(); self.c.text('vfo:0,0,7078000;'); time.sleep(1.5)
+        self.assertNotIn('BN;', self.radio.sent)
+
     def test_mode_and_split(self):
         self.c.text('modulation:0,digu;'); self.assertTrue(until(lambda: 'MD6;DT0;' in self.radio.sent))
         self.radio.params['MD'] = '6'

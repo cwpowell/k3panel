@@ -146,6 +146,7 @@ class TciBridge:
         self.meter = (0.0, 0.0)              # watts and SWR while transmitting, from the panel
         self._power = None                   # RF power asked for, not yet sent
         self._power_next = 0.0
+        self._band_asks = []                 # when to ask the K3 what a band change brought
         self.rx_sent = 0.0                   # when receive audio last went out
         self._tx_audio = False               # ...with its own audio
         self._was_connected = None
@@ -420,10 +421,16 @@ class TciBridge:
                 if len(args) > (2 if name == 'vfo' else 1) and radio.connected:
                     hz = int(float(args[-1]))
                     if 100000 <= hz <= 54000000:
-                        change = hz != self._hz(base)
+                        was = self._hz(base)
+                        change = hz != was
                         if change:
                             radio.send(f'{base}{hz:011d};')
                             radio.send(f'{base};')
+                            if base == 'FA' and hz // 1000000 != was // 1000000:
+                                # The K3 changes band, which takes it up to half a second,
+                                # and brings back the mode and filter last used there.
+                                now = time.monotonic()
+                                self._band_asks = [now + 0.6, now + 1.2]
                         self._answer(c, key, hz, asked=change)
                         return
                 self._answer(c, key, self._hz(base))
@@ -668,6 +675,11 @@ class TciBridge:
                             # PC; asks what the K3 made of it: a K3/10 stops at 12 W
                             self.radio.send(f'PC{watts:03d};')
                             self.radio.send('PC;')
+                if self._band_asks and now >= self._band_asks[0]:
+                    self._band_asks = self._band_asks[1:]
+                    if self.radio.connected:
+                        for q in ('BN;', 'MD;', 'BW;', 'IS;', 'FA;', 'FB;'):
+                            self.radio.send(q)
                 if now >= next_tell:
                     next_tell = now + 0.05
                     connected = bool(self.radio.connected)
