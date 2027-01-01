@@ -52,12 +52,13 @@ PRODUCTS = (0x0410, 0x04AA)
 class PowerMate(QObject):
     rotated = pyqtSignal(int)        # signed detents since last event (+CW / -CCW)
     pressed = pyqtSignal(bool)       # True on button down, False on release
-    status = pyqtSignal(str)         # 'connected' | 'waiting' | 'no access' | 'unavailable'
+    status = pyqtSignal(str)         # 'connected' | 'waiting' | 'in use' | 'no access' | 'unavailable'
 
     def __init__(self):
         super().__init__()
         self._run = False
         self._thr = None
+        self._found = False
 
     def available(self):
         return HAVE_HID or HAVE_EVDEV
@@ -91,6 +92,7 @@ class PowerMate(QObject):
 
     # ---- hidapi backend (Windows / macOS) ----
     def _open_hid(self):
+        self._found = False
         try:
             devs = hid.enumerate(VENDOR, 0)
         except Exception:
@@ -100,6 +102,7 @@ class PowerMate(QObject):
             target = devs[0]
         if target is None:
             return None
+        self._found = True                         # it is there; if it won't open, another program has it
         try:
             dev = hid.device()
             if target.get('path'):
@@ -114,16 +117,17 @@ class PowerMate(QObject):
     def _loop_hid(self):
         dev = None
         last_btn = 0
-        waiting = False
+        said = None
         while self._run:
             if dev is None:
                 dev = self._open_hid()
                 if dev is None:
-                    if not waiting:
-                        self.status.emit('waiting'); waiting = True
+                    state = 'in use' if self._found else 'waiting'
+                    if state != said:
+                        self.status.emit(state); said = state
                     time.sleep(1.5)
                     continue
-                last_btn = 0; waiting = False
+                last_btn = 0; said = None
                 self.status.emit('connected')
             try:
                 data = dev.read(8, timeout_ms=200)

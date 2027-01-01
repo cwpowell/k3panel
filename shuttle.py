@@ -21,6 +21,7 @@ decode; VERIFY with shuttle_probe.py when the hardware arrives):
 
 Install the dependency with:  python3 -m pip install hidapi
 """
+import sys
 import threading
 import time
 
@@ -40,12 +41,13 @@ class ShuttleXpress(QObject):
     jog = pyqtSignal(int)             # signed detents since last event (+CW / -CCW)
     shuttle = pyqtSignal(int)         # ring position -7..+7 (0 = at rest)
     button = pyqtSignal(int, bool)    # button index 0..4, True=down / False=up
-    status = pyqtSignal(str)          # 'connected' | 'waiting' | 'unavailable'
+    status = pyqtSignal(str)          # 'connected' | 'waiting' | 'in use' | 'no access' | 'unavailable'
 
     def __init__(self):
         super().__init__()
         self._run = False
         self._thr = None
+        self._found = False
 
     def available(self):
         return HAVE_HID
@@ -68,6 +70,7 @@ class ShuttleXpress(QObject):
         self._thr = None
 
     def _open(self):
+        self._found = False
         try:
             devs = hid.enumerate(VENDOR, PRODUCT)
         except Exception:
@@ -75,6 +78,7 @@ class ShuttleXpress(QObject):
         if not devs:
             return None
         t = devs[0]
+        self._found = True                         # it is there; if it won't open, something is in the way
         try:
             dev = hid.device()
             if t.get('path'):
@@ -91,16 +95,19 @@ class ShuttleXpress(QObject):
         last_jog = None
         last_btns = 0
         last_shuttle = 0
-        waiting = False
+        said = None
         while self._run:
             if dev is None:
                 dev = self._open()
                 if dev is None:
-                    if not waiting:
-                        self.status.emit('waiting'); waiting = True
+                    # macOS and Windows give it to one program at a time. On Linux it is the permission.
+                    state = ('waiting' if not self._found else
+                             'no access' if sys.platform.startswith('linux') else 'in use')
+                    if state != said:
+                        self.status.emit(state); said = state
                     time.sleep(1.5)
                     continue
-                last_jog = None; last_btns = 0; last_shuttle = 0; waiting = False
+                last_jog = None; last_btns = 0; last_shuttle = 0; said = None
                 self.status.emit('connected')
             try:
                 data = dev.read(8, timeout_ms=200)
@@ -110,6 +117,9 @@ class ShuttleXpress(QObject):
                 except Exception:
                     pass
                 dev = None
+                if last_shuttle:                   # unplugged with the ring turned: it is at rest now,
+                    last_shuttle = 0               # or the panel would go on tuning by itself
+                    self.shuttle.emit(0)
                 continue
             if not data or len(data) < 5:
                 continue

@@ -6,7 +6,20 @@ release candidates tested on the dev branch (1.1rc0). The running version is sho
 in the window title and on the Server tab, and is the single source in `k3panel.py`
 (`__version__`) that the build scripts read.
 
-## [Unreleased]
+## [1.15] - 2027-01-01
+
+Changed
+- **Volume on a knob is now the volume on this computer**: Vol on the Radio tab and Volume on the Audio tab, 2 dB a
+  click. It used to turn the K3's AF gain, which distorts through the RemoteRig above about 50%.
+- The Knobs tab shows which ShuttleXpress button is chosen. A new choice in its list counts at once.
+- Each knob has its own status there, and it says "in use by another program" when that is why it can't be opened.
+
+Fixed
+- The ShuttleXpress's ring moved CW speed, bandwidth and volume far too fast. They now go one step at a time, more often
+  the further the ring is turned. Tuning is as before.
+- Unplugging the ShuttleXpress with the ring turned left the panel tuning by itself.
+
+## [1.14] - 2027-01-01
 
 Changed
 - Call signs are in capitals as you type them.
