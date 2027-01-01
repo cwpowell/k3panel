@@ -147,6 +147,7 @@ class TciBridge:
         self._power = None                   # RF power asked for, not yet sent
         self._power_next = 0.0
         self._band_asks = []                 # when to ask the K3 what a band change brought
+        self._band_mode = ''                 # the mode (MD code) to have after it, '' for the band's own
         self.rx_sent = 0.0                   # when receive audio last went out
         self._tx_audio = False               # ...with its own audio
         self._was_connected = None
@@ -429,8 +430,12 @@ class TciBridge:
                             if base == 'FA' and hz // 1000000 != was // 1000000:
                                 # The K3 changes band, which takes it up to half a second,
                                 # and brings back the mode and filter last used there.
+                                # Data and CW modes are kept, whatever the band remembers; voice
+                                # goes to the band's own sideband unless the program asks for one.
                                 now = time.monotonic()
                                 self._band_asks = [now + 0.6, now + 1.2]
+                                md = radio.params.get('MD', '')[:1]
+                                self._band_mode = md if md in ('3', '6', '7', '9') else ''
                         self._answer(c, key, hz, asked=change)
                         return
                 self._answer(c, key, self._hz(base))
@@ -440,11 +445,14 @@ class TciBridge:
                 code = TCI_TO_K3.get(args[1].lower()) if len(args) > 1 else None
                 now = radio.params.get('MD', '')[:1]
                 if code and radio.connected:
-                    if str(code) != now:
+                    settling = bool(self._band_asks)
+                    if settling:             # the mode that is known is from before the band change
+                        self._band_mode = str(code)
+                    if str(code) != now or settling:
                         # DATA A is the K3's sound-card data sub-mode
                         radio.send(f'MD{code};' + ('DT0;' if code in (6, 9) else ''))
                         radio.send('MD;')
-                    self._answer(c, 'modulation:0', args[1].lower(), asked=str(code) != now)
+                    self._answer(c, 'modulation:0', args[1].lower(), asked=str(code) != now or settling)
                 else:
                     self._answer(c, 'modulation:0', K3_TO_TCI.get(now, 'usb'))
             elif name == 'rx_filter_band':   # rx_filter_band:0; asks, ...:0,low,high; sets
@@ -678,6 +686,10 @@ class TciBridge:
                 if self._band_asks and now >= self._band_asks[0]:
                     self._band_asks = self._band_asks[1:]
                     if self.radio.connected:
+                        md, self._band_mode = self._band_mode, ''
+                        if md and not (self.radio.link and self.radio.link.ptt):
+                            # once more: the K3 may have taken the last one before it changed band
+                            self.radio.send(f'MD{md};' + ('DT0;' if md in '69' else ''))
                         for q in ('BN;', 'MD;', 'BW;', 'IS;', 'FA;', 'FB;'):
                             self.radio.send(q)
                 if now >= next_tell:

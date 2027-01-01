@@ -37,6 +37,17 @@ def band_for_hz(hz):
     return ''
 
 
+def with_lookup_tag(ident, on=True):
+    """The station id, with WRITELOG added. QLog looks a call up (name, QTH, earlier QSOs) when it gets a grid with it,
+    as from WSJT-X, or when the id has WRITELOG in it: that program knows no grids either."""
+    return f'{ident} WRITELOG' if on and 'WRITELOG' not in ident else ident
+
+
+def sideband_for_md(md):
+    """The ADIF submode of an SSB contact: 'LSB' or 'USB'. '' in other modes."""
+    return {'1': 'LSB', '2': 'USB'}.get(str(md).strip(), '')
+
+
 def mode_for_md(md):
     return MODE_MAP.get(str(md).strip(), 'CW')
 

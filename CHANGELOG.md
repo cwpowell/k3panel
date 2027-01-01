@@ -6,6 +6,26 @@ release candidates tested on the dev branch (1.1rc0). The running version is sho
 in the window title and on the Server tab, and is the single source in `k3panel.py`
 (`__version__`) that the build scripts read.
 
+## [Unreleased]
+
+Changed
+- Call signs are in capitals as you type them.
+- **QLog looks a call up when you leave the Call box**: name, QTH and earlier QSOs. The call now goes to
+  the logging program right away, not only with the finished QSO. Without a grid, QLog looks it up only for
+  a program with WRITELOG in its id, so that is added to ours (a switch in the logging setup).
+
+Fixed
+- **A band change from a TCI program could leave the K3 in the wrong mode.** The K3 brings back the
+  mode last used on the new band. A program that was in DATA and asked for DATA again right after
+  the change was not obeyed, because the panel still had the old mode on record and saw nothing to
+  do. The mode is now sent whenever it is asked for during a band change, and once more when the K3
+  has settled. CW and DATA also outlast a band change when the program asks for no mode; voice still
+  goes to the sideband the band remembers.
+- **The signal report went back to 599 after a QSO was logged, or after `<CLRLOG>`, even on phone.**
+  It now goes to 59 on SSB, AM and FM, and a report left blank is logged and sent the same way.
+- **An SSB contact is logged with its sideband**, USB or LSB, as the ADIF submode. Switch "Say USB or LSB there" off in the
+  logging setup for CQRLOG, which would take it for the mode.
+
 ## [1.12] - 2026-12-31
 
 Fixed

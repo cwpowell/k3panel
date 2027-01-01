@@ -49,7 +49,7 @@ except Exception:
     AudioIO = None
 
 from PyQt6.QtCore import Qt, QObject, QTimer, QSettings, QEvent, pyqtSignal  # noqa: E402
-from PyQt6.QtGui import QFont, QIcon, QShortcut, QKeySequence      # noqa: E402
+from PyQt6.QtGui import QValidator, QFont, QIcon, QShortcut, QKeySequence      # noqa: E402
 from PyQt6.QtWidgets import (                                      # noqa: E402
     QApplication, QWidget, QLabel, QLineEdit, QPushButton, QSlider, QProgressBar,
     QGridLayout, QHBoxLayout, QVBoxLayout, QGroupBox, QComboBox, QTabWidget,
@@ -736,6 +736,13 @@ class K3Radio(QObject):
         # rig's values (e.g. CW sidetone pitch) because _request_initial skips
         # params it already has.
         self.params.clear()
+
+
+class Capitals(QValidator):
+    """Call signs: whatever is typed or pasted into the field becomes capitals."""
+    def validate(self, text, pos):
+        caps = ''.join(c.upper() if len(c.upper()) == 1 else c for c in text)     # (as long as it was: the cursor stays)
+        return QValidator.State.Acceptable, caps, pos
 
 
 class SmoothBar(QProgressBar):
@@ -3168,16 +3175,20 @@ class K3Panel(QWidget):
             return
         try:
             import wsjtxlog as W
-            ident = s.value('log_udp_id', 'k3panel') or 'k3panel'
+            ident = W.with_lookup_tag(s.value('log_udp_id', 'k3panel') or 'k3panel',
+                                      s.value('log_lookup', 'true') in (True, 'true'))
             host = s.value('log_udp_host', '127.0.0.1') or '127.0.0.1'
             port = int(s.value('log_udp_port', 2237))
             freq = int(getattr(self.vfoa, 'hz', 0) or 0)
             md = self.radio.params.get('MD', '3') if self.radio else '3'
             mode = W.mode_for_md(md)
             mycall = s.value('cw_mycall', '') or ''
+            cw = self.cw_macros                    # whom we are working, so that the logger can look the call up
+            call = cw.call_entry.text().strip().upper() if cw is not None else ''
             W.send_udp(host, port,
                        W.heartbeat(ident),
-                       W.status(ident, freq, mode, mycall))
+                       W.status(ident, freq, mode, mycall, s.value('op_grid', '') or '', call,
+                                cw.rst_entry.text().strip() if call else ''))
         except Exception:
             pass
 
@@ -4101,7 +4112,7 @@ class CWMacros(QWidget):
         top = QHBoxLayout()
         top.addWidget(QLabel('My Call'))
         self.mycall_edit = QLineEdit(self.s.value('cw_mycall', '') or '')
-        self.mycall_edit.setFixedWidth(72)
+        self.mycall_edit.setFixedWidth(72); self.mycall_edit.setValidator(Capitals(self))
         self.mycall_edit.editingFinished.connect(
             lambda: self.s.setValue('cw_mycall', self.mycall_edit.text().strip().upper()))
         top.addWidget(self.mycall_edit)
@@ -4162,7 +4173,8 @@ class CWMacros(QWidget):
 
         qso = QHBoxLayout()
         qso.addWidget(QLabel('Call'))
-        self.call_entry = QLineEdit(); self.call_entry.setFixedWidth(84); qso.addWidget(self.call_entry)
+        self.call_entry = QLineEdit(); self.call_entry.setValidator(Capitals(self)); self.call_entry.setFixedWidth(84); qso.addWidget(self.call_entry)
+        self.call_entry.editingFinished.connect(self.panel._send_presence)     # the logger looks it up
         qso.addWidget(QLabel('RST'))
         self.rst_entry = QLineEdit(self._rst_default()); self.rst_entry.setFixedWidth(42); qso.addWidget(self.rst_entry)
         qso.addWidget(QLabel('R'))                 # RST received (for the log)
@@ -4769,6 +4781,14 @@ class CWMacros(QWidget):
         host = QLineEdit(s.value('log_udp_host', '127.0.0.1') or '127.0.0.1')
         port = QSpinBox(); port.setRange(1, 65535); port.setValue(int(s.value('log_udp_port', 2237)))
         ident = QLineEdit(s.value('log_udp_id', 'k3panel') or 'k3panel')
+        side_cb = QCheckBox('Say USB or LSB there, not SSB')
+        side_cb.setToolTip('For QLog and N1MM+. Switch it off for CQRLOG, which would log the mode as\n'
+                           'USB instead of SSB. The ADIF file always has both.')
+        side_cb.setChecked(s.value('log_sideband', 'true') in (True, 'true'))
+        look_cb = QCheckBox('Have QLog look up a call when you leave the Call box')
+        look_cb.setToolTip('It adds WRITELOG to the station id. QLog then shows the name, QTH and\n'
+                           'earlier QSOs without waiting for a grid.')
+        look_cb.setChecked(s.value('log_lookup', 'true') in (True, 'true'))
         n3_cb = QCheckBox('Send to N3FJP logger (ACLog / contest) over TCP')
         n3_cb.setChecked(s.value('log_n3fjp_enable', 'false') in (True, 'true'))
         n3_host = QLineEdit(s.value('log_n3fjp_host', '127.0.0.1') or '127.0.0.1')
@@ -4781,25 +4801,29 @@ class CWMacros(QWidget):
         g.addWidget(QLabel('Host'), 1, 0); g.addWidget(host, 1, 1)
         g.addWidget(QLabel('Port'), 2, 0); g.addWidget(port, 2, 1)
         g.addWidget(QLabel('Station id'), 3, 0); g.addWidget(ident, 3, 1)
-        g.addWidget(n3_cb, 4, 0, 1, 2)
-        g.addWidget(QLabel('N3FJP host'), 5, 0); g.addWidget(n3_host, 5, 1)
-        g.addWidget(QLabel('N3FJP port'), 6, 0); g.addWidget(n3_port, 6, 1)
-        g.addWidget(adif_cb, 7, 0, 1, 2)
-        g.addWidget(QLabel('ADIF file'), 8, 0); g.addWidget(adif_path, 8, 1)
+        g.addWidget(side_cb, 4, 0, 1, 2)
+        g.addWidget(look_cb, 5, 0, 1, 2)
+        g.addWidget(n3_cb, 6, 0, 1, 2)
+        g.addWidget(QLabel('N3FJP host'), 7, 0); g.addWidget(n3_host, 7, 1)
+        g.addWidget(QLabel('N3FJP port'), 8, 0); g.addWidget(n3_port, 8, 1)
+        g.addWidget(adif_cb, 9, 0, 1, 2)
+        g.addWidget(QLabel('ADIF file'), 10, 0); g.addWidget(adif_path, 10, 1)
         hint = QLabel('UDP (WSJT-X) feeds CQRLOG and N1MM+ direct (2237). N3FJP uses its '
                       'own TCP API (1100) — enable it in N3FJP under Settings → API.')
         hint.setStyleSheet('color: gray;'); hint.setWordWrap(True); hint.setMaximumWidth(360)
-        g.addWidget(hint, 9, 0, 1, 2)
+        g.addWidget(hint, 11, 0, 1, 2)
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
                               QDialogButtonBox.StandardButton.Cancel)
         bb.accepted.connect(dlg.accept); bb.rejected.connect(dlg.reject)
-        g.addWidget(bb, 10, 0, 1, 2)
+        g.addWidget(bb, 12, 0, 1, 2)
         host.setMinimumWidth(220); adif_path.setMinimumWidth(220)
         if dlg.exec():
             s.setValue('log_udp_enable', 'true' if udp_cb.isChecked() else 'false')
             s.setValue('log_udp_host', host.text().strip() or '127.0.0.1')
             s.setValue('log_udp_port', port.value())
             s.setValue('log_udp_id', ident.text().strip() or 'k3panel')
+            s.setValue('log_lookup', 'true' if look_cb.isChecked() else 'false')
+            s.setValue('log_sideband', 'true' if side_cb.isChecked() else 'false')
             s.setValue('log_n3fjp_enable', 'true' if n3_cb.isChecked() else 'false')
             s.setValue('log_n3fjp_host', n3_host.text().strip() or '127.0.0.1')
             s.setValue('log_n3fjp_port', n3_port.value())
@@ -4817,8 +4841,8 @@ class CWMacros(QWidget):
         call = self.call_entry.text().strip().upper()
         if not call:
             self.sent_lbl.setText('Enter a call before logging.'); return
-        rst_s = self.rst_entry.text().strip() or '599'
-        rst_r = self.rst_r_entry.text().strip() or '599'
+        rst_s = self.rst_entry.text().strip() or self._rst_default()
+        rst_r = self.rst_r_entry.text().strip() or self._rst_default()
         name = self.name_entry.text().strip()
         qth = self.qth_entry.text().strip()
         cmt = self.cmt_entry.text().strip()
@@ -4837,7 +4861,7 @@ class CWMacros(QWidget):
             ('call', call), ('qso_date', dt.strftime('%Y%m%d')),
             ('time_on', dt.strftime('%H%M%S')), ('time_off', dt.strftime('%H%M%S')),
             ('band', band), ('freq', f'{freq_hz/1e6:.6f}' if freq_hz else ''),
-            ('mode', mode), ('rst_sent', rst_s), ('rst_rcvd', rst_r),
+            ('mode', mode), ('submode', W.sideband_for_md(md)), ('rst_sent', rst_s), ('rst_rcvd', rst_r),
             ('stx', stx), ('srx', nr_rcvd),
             ('name', name), ('qth', qth), ('comment', cmt),
             ('station_callsign', mycall), ('operator', mycall),
@@ -4846,8 +4870,11 @@ class CWMacros(QWidget):
         s = self.s
         if s.value('log_udp_enable', 'true') in (True, 'true'):
             try:
-                ident = s.value('log_udp_id', 'k3panel') or 'k3panel'
-                m5 = W.qso_logged(dt, call, '', freq_hz, mode, rst_s, rst_r, '',
+                ident = W.with_lookup_tag(s.value('log_udp_id', 'k3panel') or 'k3panel',
+                                      s.value('log_lookup', 'true') in (True, 'true'))
+                # One field for the mode here: QLog makes SSB and the submode of USB or LSB
+                side = s.value('log_sideband', 'true') in (True, 'true') and W.sideband_for_md(md)
+                m5 = W.qso_logged(dt, call, '', freq_hz, side or mode, rst_s, rst_r, '',
                                   cmt, name, dt, mycall, mycall, mygrid, ident=ident)
                 m12 = W.logged_adif(W.adif_file_text(rec), ident=ident)
                 W.send_udp(s.value('log_udp_host', '127.0.0.1') or '127.0.0.1',
@@ -4878,7 +4905,7 @@ class CWMacros(QWidget):
         for w in (self.call_entry, self.nr_rcvd_entry, self.name_entry,
                   self.qth_entry, self.cmt_entry):
             w.clear()
-        self.rst_entry.setText('599'); self.rst_r_entry.setText('599')
+        self.rst_entry.setText(self._rst_default()); self.rst_r_entry.setText(self._rst_default())
         self.call_entry.setFocus()
 
     def set_serial(self, n):
@@ -4921,7 +4948,7 @@ class CWMacros(QWidget):
                 return self.call_entry.text().strip().upper()
             if name == 'RST':
                 # Send CW cut numbers: 9->N, 0->T, so 599 -> 5NN (the log keeps 599).
-                return (self.rst_entry.text().strip() or '599').translate(self._CUT)
+                return (self.rst_entry.text().strip() or self._rst_default()).translate(self._CUT)
             if name == 'CNTR':
                 # Contest serial as CW cut numbers (0->T, 1->A, 9->N). Single digits
                 # pad to 3 (1 -> TTA, 9 -> TTN); 10 and up are sent at natural width
@@ -4969,7 +4996,7 @@ class CWMacros(QWidget):
         for _ in range(n_decr):
             self.set_serial(self.serial - 1)
         if do_clr:
-            self.call_entry.clear(); self.rst_entry.setText('599')
+            self.call_entry.clear(); self.rst_entry.setText(self._rst_default())
 
     def _send_typed(self):
         t = self.entry.text().strip()

@@ -137,6 +137,24 @@ class Tci(unittest.TestCase):
         self.radio.sent.clear(); self.c.text('vfo:0,0,7078000;'); time.sleep(1.5)
         self.assertNotIn('BN;', self.radio.sent)
 
+    def modes(self): return [s for s in self.radio.sent if s.startswith('MD') and s[2].isdigit()]
+
+    def test_data_mode_outlives_a_band_change(self):
+        self.radio.params['MD'] = '6'        # in DATA, and the K3 goes to what the band had
+        self.radio.sent.clear(); self.c.text('vfo:0,0,7078000;modulation:0,digu;')
+        self.assertTrue(until(lambda: 'FA00007078000;' in self.radio.sent)); self.radio.params['FA'] = '00007078000'
+        self.assertTrue(until(lambda: len(self.modes()) == 2))      # asked at once, and again when it has settled
+        self.assertEqual(set(self.modes()), {'MD6;DT0;'})
+        self.assertLess(self.radio.sent.index('FA00007078000;'), self.radio.sent.index('MD6;DT0;'))
+        self.radio.sent.clear(); self.c.text('vfo:0,0,14078000;')   # the band alone: the mode stays too
+        self.assertTrue(until(lambda: self.modes() == ['MD6;DT0;']))
+        self.assertTrue(until(lambda: self.radio.sent.count('BN;') == 2))
+        self.assertEqual(self.modes(), ['MD6;DT0;'])
+
+    def test_voice_takes_the_sideband_of_the_band(self):
+        self.radio.sent.clear(); self.c.text('vfo:0,0,7178000;')
+        self.assertTrue(until(lambda: self.radio.sent.count('BN;') == 2)); self.assertEqual(self.modes(), [])
+
     def test_mode_and_split(self):
         self.c.text('modulation:0,digu;'); self.assertTrue(until(lambda: 'MD6;DT0;' in self.radio.sent))
         self.radio.params['MD'] = '6'
